@@ -183,6 +183,11 @@ export class PeerState {
     return this.peer.persistent;
   }
 
+  /** (DFP) See `Peer.symmetric`. Read live, like `persistent`. */
+  get symmetric() {
+    return this.peer.symmetric;
+  }
+
   pushOutgoingMessage(msg: SyncMessage) {
     this.peer.outgoing.push(msg);
   }

@@ -121,6 +121,15 @@ export interface Peer {
   role: "server" | "client";
   priority?: number;
   persistent?: boolean;
+  /**
+   * (DFP) This peer belongs to a full mesh with this node: it talks directly to every other
+   * `symmetric` peer, and everyone is a `server` of everyone. Interest that is not this node's
+   * own — an `onlyKnownState` shell, left by somebody else's LOAD — is not passed on between
+   * symmetric peers: whoever asked already talks to them, and passing it on closes a cycle
+   * where everything anyone touched ends up in every peer's join sweep. Servers that are not
+   * symmetric (an upstream sync server, a relay) still get it, as upstream does.
+   */
+  symmetric?: boolean;
 }
 
 function isPersistentServerPeer(peer: Peer | PeerState): boolean {
@@ -638,6 +647,12 @@ export class SyncManager {
         // restore a subscription we never had. This prevents loading
         // content for CoValues we don't actually care about.
         continue;
+      } else if (peer.symmetric && coValue.loadingState === "onlyKnownState") {
+        // (DFP) A shell some other peer's LOAD left here is that peer's interest, and in a
+        // full mesh it talks to this one directly. Skipped like `unknown`, known state
+        // included: an "empty" one would make a later mount from storage push the whole
+        // content instead of sending a LOAD.
+        continue;
       } else if (!peer.loadRequestSent.has(coValue.id)) {
         // For garbageCollected/onlyKnownState: knownState() returns lastKnownState
         // For unavailable/loading/errored: knownState() returns empty state
@@ -866,7 +881,11 @@ export class SyncManager {
         // Subscribe to server peers (e.g., core) to receive future updates.
         // Even though we responded with KNOWN (client has everything), we need
         // to establish a subscription so that updates from core flow to us.
-        const serverPeers = this.getServerPeers(msg.id, peer.id);
+        // (DFP) Except, for a symmetric asker, the other symmetric peers: it talks
+        // to them itself (see `Peer.symmetric`).
+        const serverPeers = this.getServerPeers(msg.id, peer.id).filter(
+          (server) => !(peer.symmetric && server.symmetric),
+        );
         coValue.loadFromPeers(serverPeers, "low-priority");
 
         return;
