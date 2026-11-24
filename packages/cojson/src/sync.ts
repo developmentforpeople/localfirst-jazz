@@ -653,9 +653,31 @@ export class SyncManager {
         // included: an "empty" one would make a later mount from storage push the whole
         // content instead of sending a LOAD.
         continue;
+      } else if (
+        coValue.loadingState === "loading" &&
+        coValue.getLoadingStateForPeer("storage") === "pending"
+      ) {
+        // (DFP) Its disk has not answered yet, and until it does the known state is empty: a
+        // LOAD now tells this peer «I have nothing» and brings back the whole content,
+        // to be discarded once the disk delivers. Found, mounting it asks every server that is
+        // not following it, with the real known state (end of `handleNewContent`). Not found,
+        // this peer gets the LOAD it would have got now — `load()` will not send it if it fixed
+        // its peer list before this peer joined.
+        coValue.loadFromStorage((found) => {
+          if (found || peer.closed) {
+            return;
+          }
+          if (!peer.loadRequestSent.has(coValue.id)) {
+            peer.sendLoadRequest(coValue, "low-priority");
+          }
+          if (!peer.getKnownState(coValue.id)) {
+            peer.setKnownState(coValue.id, "empty");
+          }
+        });
+        continue;
       } else if (!peer.loadRequestSent.has(coValue.id)) {
         // For garbageCollected/onlyKnownState: knownState() returns lastKnownState
-        // For unavailable/loading/errored: knownState() returns empty state
+        // For unavailable/errored, or loading from peers only: knownState() returns empty state
         peer.sendLoadRequest(coValue, "low-priority");
       }
 
