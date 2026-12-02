@@ -1,11 +1,11 @@
-import type { RawCoID } from "../ids.js";
+import type { RawCoID, SessionID } from "../ids.js";
 import {
   cloneKnownState,
   combineKnownStates,
   CoValueKnownState,
   emptyKnownState,
 } from "../knownState.js";
-import { PeerID } from "../sync.js";
+import type { NewContentMessage, PeerID, SessionNewContent } from "../sync.js";
 
 export class PeerKnownState {
   readonly id: RawCoID;
@@ -47,6 +47,29 @@ export class PeerKnownState {
     }
 
     combineKnownStates(this.optimisticKnownState, value);
+  }
+
+  /**
+   * (DFP) The transport could not deliver `content`: the peer may have none of it. What the
+   * optimistic state took for sent goes back to where that message started — never below what the
+   * peer confirmed, which it has whatever happened to this message.
+   */
+  rollbackOptimistic(content: NewContentMessage) {
+    const optimistic = this.optimisticKnownState;
+    if (!optimistic) return;
+
+    for (const [sessionID, session] of Object.entries(content.new) as [
+      SessionID,
+      SessionNewContent,
+    ][]) {
+      const confirmed = this.knownState.sessions[sessionID] ?? 0;
+      const target = Math.max(confirmed, session.after);
+      if (target >= (optimistic.sessions[sessionID] ?? 0)) continue;
+      if (target === 0) delete optimistic.sessions[sessionID];
+      else optimistic.sessions[sessionID] = target;
+    }
+
+    if (content.header && !this.knownState.header) optimistic.header = false;
   }
 
   /**

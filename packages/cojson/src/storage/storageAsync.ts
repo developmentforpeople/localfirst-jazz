@@ -17,6 +17,7 @@ import {
   setSessionCounter,
 } from "../knownState.js";
 import { StorageKnownState } from "./knownState.js";
+import { readNextPieceSince } from "./readNextPiece.js";
 import { DeletedCoValuesEraserScheduler } from "./DeletedCoValuesEraserScheduler.js";
 import {
   collectNewTxs,
@@ -106,6 +107,13 @@ export class StorageApiAsync implements StorageAPI {
 
     this.pendingKnownStateLoads.set(id, loadPromise);
     loadPromise.then(callback);
+  }
+
+  readNextPieceSince(
+    id: RawCoID,
+    since: CoValueKnownState | undefined,
+  ): Promise<NewContentMessage | undefined> {
+    return readNextPieceSince(this.dbClient, id, since);
   }
 
   async load(

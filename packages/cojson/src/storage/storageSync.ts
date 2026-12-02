@@ -11,6 +11,7 @@ import {
 } from "../exports.js";
 import { NewContentMessage, type PeerID } from "../sync.js";
 import { StorageKnownState } from "./knownState.js";
+import { readNextPieceSince } from "./readNextPiece.js";
 import {
   CoValueKnownState,
   emptyKnownState,
@@ -111,6 +112,13 @@ export class StorageApiSync implements StorageAPI {
     callback: (knownState: CoValueKnownState | undefined) => void,
   ): void {
     callback(this.dbClient.getCoValueKnownState(id));
+  }
+
+  readNextPieceSince(
+    id: RawCoID,
+    since: CoValueKnownState | undefined,
+  ): Promise<NewContentMessage | undefined> {
+    return readNextPieceSince(this.dbClient, id, since);
   }
 
   async load(

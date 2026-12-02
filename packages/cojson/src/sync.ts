@@ -2,6 +2,7 @@ import { base58 } from "@scure/base";
 import { md5 } from "@noble/hashes/legacy";
 import { Histogram, ValueType, metrics } from "@opentelemetry/api";
 import { PeerState } from "./PeerState.js";
+import { PeerPendingContent } from "./queue/PeerPendingContent.js";
 import { SyncStateManager } from "./SyncStateManager.js";
 import { UnsyncedCoValuesTracker } from "./UnsyncedCoValuesTracker.js";
 import {
@@ -112,6 +113,25 @@ export interface OutgoingPeerChannel {
   push: (msg: SyncMessage | DisconnectedError) => void;
   close: () => void;
   onClose: (callback: () => void) => void;
+  /**
+   * (DFP) Optional: a transport that has it takes content at its own pace. cojson then stops
+   * pushing `content` messages to it and notes by id what the peer is owed (`PeerPendingContent`),
+   * calling the returned `wake` whenever something becomes owed. The transport calls
+   * `source.next()` when it has room — one call at a time, awaiting each — and
+   * `source.failed(msg)` for a content message it could not deliver. Every other message (`load`,
+   * `known`, `done`, `reconcile`…) still comes through `push`.
+   *
+   * Without it, as upstream: every content message is pushed the moment it exists.
+   */
+  pullContent?: (source: PendingContentSource) => () => void;
+}
+
+/** (DFP) See `OutgoingPeerChannel.pullContent`. */
+export interface PendingContentSource {
+  /** The next content message owed to this peer, computed now; `undefined` when none is owed. */
+  next: () => Promise<NewContentMessage | undefined>;
+  /** The transport could not deliver `msg`: what it carried is owed again. Does not `wake`. */
+  failed: (msg: NewContentMessage) => void;
 }
 
 export interface Peer {
@@ -331,7 +351,10 @@ export class SyncManager {
       peer.getOptimisticKnownState(id),
     );
 
-    if (newContentPieces) {
+    if (newContentPieces && peer.pendingContent) {
+      // (DFP) Owed, not sent: the difference is taken again when the transport has room.
+      peer.pendingContent.add(id, newContentPieces[0]!.priority);
+    } else if (newContentPieces) {
       for (const piece of newContentPieces) {
         this.trySendToPeer(peer, piece);
       }
@@ -798,6 +821,11 @@ export class SyncManager {
       : new PeerState(peer, undefined);
 
     this.peers[peer.id] = peerState;
+
+    if (peer.outgoing.pullContent) {
+      peerState.pendingContent = new PeerPendingContent(peerState, this.local);
+      peerState.pendingContent.attach(peer.outgoing.pullContent);
+    }
 
     this.peersCounter.add(1, { role: peer.role });
 
@@ -1560,10 +1588,15 @@ export class SyncManager {
         continue;
       }
 
-      // We assume that the peer already knows anything before this content
-      // Any eventual reconciliation will be handled through the known state messages exchange
-      this.trySendToPeer(peer, content);
-      peer.combineOptimisticWith(coValue.id, contentKnownState);
+      if (peer.pendingContent) {
+        // (DFP) Owed, not sent: ten writes before the transport has room go out as one difference.
+        peer.pendingContent.add(coValue.id, content.priority);
+      } else {
+        // We assume that the peer already knows anything before this content
+        // Any eventual reconciliation will be handled through the known state messages exchange
+        this.trySendToPeer(peer, content);
+        peer.combineOptimisticWith(coValue.id, contentKnownState);
+      }
       peer.trackToldKnownState(coValue.id);
     }
   }

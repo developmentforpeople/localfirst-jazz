@@ -60,6 +60,15 @@ export interface StorageAPI {
     callback: (data: NewContentMessage) => void,
     done?: (found: boolean) => void,
   ): void;
+  /**
+   * (DFP) The next piece a peer at `since` needs, read off disk without telling the storage
+   * anything: see `readNextPieceSince`. `undefined` when the peer has it all or the id is not here.
+   */
+  readNextPieceSince(
+    id: RawCoID,
+    since: CoValueKnownState | undefined,
+  ): Promise<NewContentMessage | undefined>;
+
   store(data: NewContentMessage, handleCorrection: CorrectionCallback): void;
 
   streamingQueue?: StorageStreamingQueue;

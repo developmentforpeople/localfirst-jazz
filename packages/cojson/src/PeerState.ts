@@ -8,7 +8,8 @@ import {
   type LoadMode,
   OutgoingLoadQueue,
 } from "./queue/OutgoingLoadQueue.js";
-import { Peer, SyncMessage } from "./sync.js";
+import type { PeerPendingContent } from "./queue/PeerPendingContent.js";
+import { NewContentMessage, Peer, SyncMessage } from "./sync.js";
 
 export class PeerState {
   /**
@@ -58,6 +59,12 @@ export class PeerState {
 
     return new PeerState(peer, knownStates);
   }
+
+  /**
+   * (DFP) What this peer is owed, when its transport takes content at its own pace
+   * (`OutgoingPeerChannel.pullContent`). Set by `SyncManager.addPeer`; `undefined` otherwise.
+   */
+  pendingContent?: PeerPendingContent;
 
   readonly toldKnownState: Set<RawCoID> = new Set();
   readonly loadRequestSent: Set<RawCoID> = new Set();
@@ -114,6 +121,14 @@ export class PeerState {
     const knownState = this.getOrCreateKnownState(id);
     knownState.combineWith(value);
     this.triggerUpdate(id, knownState);
+  }
+
+  /** (DFP) See `PeerKnownState.rollbackOptimistic`. */
+  rollbackOptimistic(content: NewContentMessage) {
+    const knownState = this._knownStates.get(content.id);
+    if (!knownState) return;
+    knownState.rollbackOptimistic(content);
+    this.triggerUpdate(content.id, knownState);
   }
 
   combineOptimisticWith(id: RawCoID, value: CoValueKnownState) {
@@ -227,6 +242,7 @@ export class PeerState {
 
     this.closed = true;
     this.loadQueue.clear();
+    this.pendingContent?.close();
     this.peer.outgoing.push("Disconnected");
     this.peer.outgoing.close();
     this.peer.incoming.close();

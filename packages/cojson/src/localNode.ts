@@ -137,6 +137,15 @@ export class LocalNode {
     );
   }
 
+  /**
+   * (DFP) The core for `id` if this node has one, without creating a shell or counting it as an
+   * access for the garbage collector: for whoever needs to know whether a CoValue is mounted
+   * without keeping it so.
+   */
+  peekCoValue(id: RawCoID): CoValueCore | undefined {
+    return this.coValues.get(id);
+  }
+
   isCoValueInMemory(id: RawCoID) {
     const state = this.coValues.get(id)?.loadingState;
 

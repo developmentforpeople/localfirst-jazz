@@ -77,6 +77,7 @@ function createMockStorage(
   } = {},
 ): StorageAPI {
   return {
+    readNextPieceSince: vi.fn(async () => undefined),
     getCoValueIDs: opts.getCoValueIDs || vi.fn(),
     getCoValueCount: opts.getCoValueCount || vi.fn(),
     markDeleteAsValid: opts.markDeleteAsValid || vi.fn(),
