@@ -2,6 +2,7 @@ import { base58 } from "@scure/base";
 import { md5 } from "@noble/hashes/legacy";
 import { Histogram, ValueType, metrics } from "@opentelemetry/api";
 import { PeerState } from "./PeerState.js";
+import { PeerPendingContent } from "./queue/PeerPendingContent.js";
 import { SyncStateManager } from "./SyncStateManager.js";
 import { UnsyncedCoValuesTracker } from "./UnsyncedCoValuesTracker.js";
 import {
@@ -28,6 +29,7 @@ import type { StorageStreamingQueue } from "./queue/StorageStreamingQueue.js";
 import { OngoingStorageReconciliationTracker } from "./OngoingStorageReconciliationTracker.js";
 import { StorageReconciliationServerAckTracker } from "./StorageReconciliationAckTracker.js";
 import {
+  areCurrentSessionsInSyncWith,
   CoValueKnownState,
   knownStateFrom,
   KnownStateSessions,
@@ -112,6 +114,25 @@ export interface OutgoingPeerChannel {
   push: (msg: SyncMessage | DisconnectedError) => void;
   close: () => void;
   onClose: (callback: () => void) => void;
+  /**
+   * (DFP) Optional: a transport that has it takes content at its own pace. cojson then stops
+   * pushing `content` messages to it and notes by id what the peer is owed (`PeerPendingContent`),
+   * calling the returned `wake` whenever something becomes owed. The transport calls
+   * `source.next()` when it has room — one call at a time, awaiting each — and
+   * `source.failed(msg)` for a content message it could not deliver. Every other message (`load`,
+   * `known`, `done`, `reconcile`…) still comes through `push`.
+   *
+   * Without it, as upstream: every content message is pushed the moment it exists.
+   */
+  pullContent?: (source: PendingContentSource) => () => void;
+}
+
+/** (DFP) See `OutgoingPeerChannel.pullContent`. */
+export interface PendingContentSource {
+  /** The next content message owed to this peer, computed now; `undefined` when none is owed. */
+  next: () => Promise<NewContentMessage | undefined>;
+  /** The transport could not deliver `msg`: what it carried is owed again. Does not `wake`. */
+  failed: (msg: NewContentMessage) => void;
 }
 
 export interface Peer {
@@ -331,7 +352,10 @@ export class SyncManager {
       peer.getOptimisticKnownState(id),
     );
 
-    if (newContentPieces) {
+    if (newContentPieces && peer.pendingContent) {
+      // (DFP) Owed, not sent: the difference is taken again when the transport has room.
+      peer.pendingContent.add(id, newContentPieces[0]!.priority);
+    } else if (newContentPieces) {
       for (const piece of newContentPieces) {
         this.trySendToPeer(peer, piece);
       }
@@ -556,8 +580,32 @@ export class SyncManager {
                     // This will add it back to the tracker and set up subscriptions
                     this.trackSyncState(coValueId);
 
-                    // Load the CoValue from storage (this will trigger sync if peers are connected)
                     const coValue = this.local.getCoValue(coValueId);
+
+                    // (DFP) Peers that pull their content need it owed, not mounted: what is on
+                    // disk is announced with a `load`, and their `known` answer makes it owed
+                    // (`handleKnownState`). Only the known state is read.
+                    const peers = this.getPersistentServerPeers(coValueId);
+                    if (
+                      peers.length > 0 &&
+                      peers.every((peer) => peer.pendingContent)
+                    ) {
+                      coValue.getKnownStateFromStorage((knownState) => {
+                        if (!knownState) {
+                          this.unsyncedTracker.removeAll(coValueId);
+                        } else {
+                          for (const peer of peers) {
+                            if (!peer.closed) {
+                              peer.sendLoadRequest(coValue, "low-priority");
+                            }
+                          }
+                        }
+                        resolve();
+                      });
+                      return;
+                    }
+
+                    // Load the CoValue from storage (this will trigger sync if peers are connected)
                     coValue.loadFromStorage((found) => {
                       if (!found) {
                         // CoValue could not be loaded from storage, stop tracking
@@ -799,6 +847,11 @@ export class SyncManager {
 
     this.peers[peer.id] = peerState;
 
+    if (peer.outgoing.pullContent) {
+      peerState.pendingContent = new PeerPendingContent(peerState, this.local);
+      peerState.pendingContent.attach(peer.outgoing.pullContent);
+    }
+
     this.peersCounter.add(1, { role: peer.role });
 
     const unsubscribeFromKnownStatesUpdates =
@@ -827,7 +880,62 @@ export class SyncManager {
       if (!peer.persistent && this.peers[peer.id] === peerState) {
         this.removePeer(peer.id);
       }
+
+      if (peerState.promisedContent.size > 0) {
+        this.forgetUnpaidPromises(peerState).catch((error) => {
+          logger.warn("Could not drop the content a closed peer promised", {
+            peerId: peer.id,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+      }
     });
+  }
+
+  /**
+   * (DFP) A peer that announced more of a CoValue than it sent (`expectContentUntil`) and then went
+   * away leaves that promise in the core, and the core announces it as had: in every `load` and
+   * `known`, `knownStateWithStreaming()`. When the peer comes back it reads that as paid and never
+   * sends the rest. Only a restart of this node used to clear it.
+   *
+   * The promise lives in the Rust core, which has no way to drop it; leaving memory does, because
+   * the shell keeps what is really there (`internalUnmountCoValue`). So: wait for what arrived to be
+   * on disk (a read off disk before the write lands would miss it), and unmount.
+   *
+   * The peer still believes the promise: a plain `known` is merged into what it thinks we have, so
+   * it can only raise it. A correction replaces it, as `correctPeersAfterFailedRead` does when it is
+   * storage that will not deliver. A new connection's reconciliation already announces what is out
+   * of memory as it is; the correction is for a peer that came back while this waited for the disk,
+   * whose reconciliation went out with the promise. Not a `load`: one already in flight for the id
+   * swallows it (`OutgoingLoadQueue.enqueue`).
+   *
+   * A core with listeners does not leave memory, and keeps its promise.
+   */
+  private async forgetUnpaidPromises(closed: PeerState) {
+    for (const id of closed.promisedContent) {
+      if (!this.isUnpaidPromise(id)) continue;
+
+      await this.waitForStorageSync(id);
+
+      if (!this.isUnpaidPromise(id)) continue;
+      if (!this.local.internalUnmountCoValue(id)) continue;
+
+      const current = this.peers[closed.id];
+      if (current && current !== closed && !current.closed) {
+        this.trySendToPeer(current, {
+          action: "known",
+          isCorrection: true,
+          ...this.local.getCoValue(id).knownState(),
+        });
+        current.trackToldKnownState(id);
+      }
+    }
+  }
+
+  /** Still short of a promise, and not because this node is reading it off its own disk. */
+  private isUnpaidPromise(id: RawCoID) {
+    const core = this.local.getCoValue(id);
+    return core.isStreaming() && !core.isWaitingForStorage();
   }
 
   removePeer(peerId: PeerID) {
@@ -1014,9 +1122,15 @@ export class SyncManager {
     } else if (coValue.isKnownStateAvailable()) {
       // Validate if content is missing before loading it from storage
       if (!this.syncState.isSynced(peer, msg.id)) {
-        this.local.loadCoValueCore(msg.id).then(() => {
-          this.sendNewContent(msg.id, peer);
-        });
+        if (peer.pendingContent) {
+          // (DFP) Owed, not mounted: the transport reads it off disk when it has room. Mounting it
+          // here remounted a whole block for every intermediate `known` of a slow peer.
+          peer.pendingContent.add(msg.id);
+        } else {
+          this.local.loadCoValueCore(msg.id).then(() => {
+            this.sendNewContent(msg.id, peer);
+          });
+        }
       }
     }
 
@@ -1259,6 +1373,11 @@ export class SyncManager {
       }
     } else if (msg.expectContentUntil) {
       coValue.verified.setStreamingKnownState(msg.expectContentUntil);
+    }
+
+    if (peer && msg.expectContentUntil) {
+      // (DFP) Who promised it: if that connection ends unpaid, the promise has to go.
+      peer.promisedContent.add(msg.id);
     }
 
     // At this point the CoValue must be in memory, if not we have a bug
@@ -1560,10 +1679,15 @@ export class SyncManager {
         continue;
       }
 
-      // We assume that the peer already knows anything before this content
-      // Any eventual reconciliation will be handled through the known state messages exchange
-      this.trySendToPeer(peer, content);
-      peer.combineOptimisticWith(coValue.id, contentKnownState);
+      if (peer.pendingContent) {
+        // (DFP) Owed, not sent: ten writes before the transport has room go out as one difference.
+        peer.pendingContent.add(coValue.id, content.priority);
+      } else {
+        // We assume that the peer already knows anything before this content
+        // Any eventual reconciliation will be handled through the known state messages exchange
+        this.trySendToPeer(peer, content);
+        peer.combineOptimisticWith(coValue.id, contentKnownState);
+      }
       peer.trackToldKnownState(coValue.id);
     }
   }
@@ -1654,6 +1778,35 @@ export class SyncManager {
     // The CoValue will be reloaded into memory and synced when a peer is added.
     return this.getPersistentServerPeers(id).every((peer) =>
       this.syncState.isSynced(peer, id),
+    );
+  }
+
+  /**
+   * (DFP) Whether `id` can leave memory with nothing lost or held up. Used by
+   * `LocalNode.internalUnmountCoValue`.
+   *
+   * Upstream waits until every persistent server peer has it (`isSyncedToServerPeers`), so a slow
+   * peer kept a CoValue mounted for as long as it took to receive it. A peer that pulls its content
+   * (`pendingContent`) does not need it mounted: what it is owed is computed when its transport has
+   * room, off disk if need be. For those the condition is the disk — what is in memory is stored —
+   * because a piece read off disk before the write lands would miss it and drop the id as paid. A
+   * peer that is pushed to (no `pullContent`) still keeps it in memory until it has it.
+   */
+  canLeaveMemory(id: RawCoID): boolean {
+    if (this.isSyncedToServerPeers(id)) return true;
+
+    const owed = this.getPersistentServerPeers(id).filter(
+      (peer) => !this.syncState.isSynced(peer, id),
+    );
+    if (owed.some((peer) => !peer.pendingContent)) return false;
+
+    const storage = this.local.storage;
+    if (!storage) return false;
+    const inMemory = this.local.getCoValue(id).knownState();
+    const stored = storage.getKnownState(id);
+    return (
+      (stored.header || !inMemory.header) &&
+      areCurrentSessionsInSyncWith(inMemory.sessions, stored.sessions)
     );
   }
 
