@@ -4,7 +4,8 @@
  * The link from A to B mimics `jazz-trystero`'s peer adapter in its pull form: control messages
  * (`load`, `known`…) queue by priority, content is asked of cojson only when the link has room,
  * one message at a time, and a content message it cannot deliver goes back with `failed()`. B's
- * answers go back to A at once. What is measured is what the link holds: with the push model a
+ * answers go back to A at once, its content pulled as well: on the mesh both ends pull, and a peer
+ * that is pushed to keeps a CoValue in memory (`canLeaveMemory`). What is measured is what the link holds: with the push model a
  * 10 MB write held 18 MB in it (step 0 of the plan that brought this in).
  */
 import { afterEach, describe, expect, test } from "vitest";
@@ -135,6 +136,20 @@ function pullLink(opts: {
     },
   };
 
+  // B's way back pulls its content too, as both ends of a mesh link do, but with no pace of its
+  // own: what cojson hands it goes to A at once.
+  let backSource: PendingContentSource | undefined;
+  let pumping = false;
+  async function pumpBack() {
+    if (pumping) return;
+    pumping = true;
+    let msg: SyncMessage | undefined;
+    while (!closed && (msg = await backSource?.next())) {
+      toA.push(clone(msg));
+    }
+    pumping = false;
+  }
+
   const aOnB: Peer = {
     id: "A",
     role: "server",
@@ -144,6 +159,10 @@ function pullLink(opts: {
       push(msg) {
         if (msg === "Disconnected" || closed) return;
         queueMicrotask(() => toA.push(clone(msg)));
+      },
+      pullContent(s) {
+        backSource = s;
+        return () => void pumpBack();
       },
       close() {
         closed = true;
@@ -451,9 +470,8 @@ describe("a CoValue owed to a slow peer leaves memory once on disk (DFP)", () =>
     }
 
     // Six whole blocks reach B (three pieces each), then A goes down with the rest owed. The cut
-    // is between blocks on purpose: a block B holds half of when A goes down is never completed,
-    // with or without this change, because B's `load` announces what it expects as had
-    // (`knownStateWithStreaming`). That is the receiving side, outside this test.
+    // is between blocks, so that what is measured is the sender; a cut halfway through a block is
+    // the receiver's business, in "a block left half delivered" below.
     first.step(6 * Math.ceil(BLOCK_SIZE / PIECE));
     await waitUntil(() => first.isIdle());
     const onB = mounted.ids.filter(
@@ -477,6 +495,83 @@ describe("a CoValue owed to a slow peer leaves memory once on disk (DFP)", () =>
     ).toBe(true);
     expect(mounted.peak()).toBeLessThanOrEqual(1);
   }, 40_000);
+
+  describe("a block left half delivered when the sender goes away", () => {
+    /**
+     * B ends up with six whole blocks and the first piece of the seventh, which carries the promise
+     * of the rest (`expectContentUntil`). Until the sender's connection ended, B announced that
+     * promise as had, and the sender never sent the rest.
+     */
+    async function cutHalfwayThroughABlock() {
+      const filename = getDbPath();
+      const ctxA = setupTestNode();
+      await ctxA.addAsyncStorage({ ourName: "A", filename });
+      const ctxB = setupTestNode();
+      ctxB.addStorage({ ourName: "B" });
+      const B = ctxB.node;
+      const first = pullLink({ paused: true });
+      ctxA.node.syncManager.addPeer(first.bOnA);
+      B.syncManager.addPeer(first.aOnB);
+      const group = ctxA.node.createGroup();
+      first.step(1);
+      expect(await waitUntil(() => hasAll(ctxA.node, B, group.id))).toBe(true);
+
+      const ids: RawCoID[] = [];
+      for (let i = 0; i < 8; i++) {
+        const block = await writeBlock(ctxA.node, group, i);
+        expect(block.core.unmount()).toBe(true);
+        ids.push(block.id);
+      }
+
+      first.step(6 * Math.ceil(BLOCK_SIZE / PIECE) + 1);
+      const half = ids[6]!;
+      expect(
+        await waitUntil(
+          () => first.isIdle() && B.getCoValue(half).isStreaming(),
+        ),
+      ).toBe(true);
+      expect(hasAll(ctxA.node, B, half)).toBe(false);
+      expect(ids.slice(0, 6).every((id) => hasAll(ctxA.node, B, id))).toBe(
+        true,
+      );
+
+      return { ctxA, ctxB, filename, ids };
+    }
+
+    test("the sender restarts and comes back: the receiver ends with every block whole", async () => {
+      const { ctxA, ctxB, filename, ids } = await cutHalfwayThroughABlock();
+      const B = ctxB.node;
+
+      const A = await ctxA.restart();
+      await ctxA.addAsyncStorage({ ourName: "A", filename });
+      const second = pullLink({});
+      A.syncManager.addPeer(second.bOnA);
+      B.syncManager.addPeer(second.aOnB);
+
+      expect(
+        await waitUntil(() => ids.every((id) => hasAll(A, B, id)), 20_000),
+      ).toBe(true);
+      expect(B.getCoValue(ids[6]!).isStreaming()).toBe(false);
+    }, 30_000);
+
+    test("the link drops and comes back, nobody restarts: the same", async () => {
+      const { ctxA, ctxB, ids } = await cutHalfwayThroughABlock();
+      const A = ctxA.node;
+      const B = ctxB.node;
+
+      // The sender keeps what B told it before the drop, the promise counted as had.
+      B.syncManager.peers["A"]!.gracefulShutdown();
+      A.syncManager.peers["B"]!.gracefulShutdown();
+      const second = pullLink({});
+      A.syncManager.addPeer(second.bOnA);
+      B.syncManager.addPeer(second.aOnB);
+
+      expect(
+        await waitUntil(() => ids.every((id) => hasAll(A, B, id)), 20_000),
+      ).toBe(true);
+      expect(B.getCoValue(ids[6]!).isStreaming()).toBe(false);
+    }, 30_000);
+  });
 
   test("what is owed and not on disk yet stays in memory", async () => {
     const { A, group } = await setup({ paused: true });

@@ -68,6 +68,12 @@ export class PeerState {
 
   readonly toldKnownState: Set<RawCoID> = new Set();
   readonly loadRequestSent: Set<RawCoID> = new Set();
+  /**
+   * (DFP) Ids this peer announced more content of than it had sent (`expectContentUntil`). It goes
+   * with this PeerState on purpose: a reconnect starts a new one, and what is left here is what the
+   * old connection promised and may never pay. See `SyncManager.forgetUnpaidPromises`.
+   */
+  readonly promisedContent: Set<RawCoID> = new Set();
   private loadQueue: OutgoingLoadQueue;
 
   sendLoadRequest(coValue: CoValueCore, mode?: LoadMode): void {

@@ -880,7 +880,62 @@ export class SyncManager {
       if (!peer.persistent && this.peers[peer.id] === peerState) {
         this.removePeer(peer.id);
       }
+
+      if (peerState.promisedContent.size > 0) {
+        this.forgetUnpaidPromises(peerState).catch((error) => {
+          logger.warn("Could not drop the content a closed peer promised", {
+            peerId: peer.id,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+      }
     });
+  }
+
+  /**
+   * (DFP) A peer that announced more of a CoValue than it sent (`expectContentUntil`) and then went
+   * away leaves that promise in the core, and the core announces it as had: in every `load` and
+   * `known`, `knownStateWithStreaming()`. When the peer comes back it reads that as paid and never
+   * sends the rest. Only a restart of this node used to clear it.
+   *
+   * The promise lives in the Rust core, which has no way to drop it; leaving memory does, because
+   * the shell keeps what is really there (`internalUnmountCoValue`). So: wait for what arrived to be
+   * on disk (a read off disk before the write lands would miss it), and unmount.
+   *
+   * The peer still believes the promise: a plain `known` is merged into what it thinks we have, so
+   * it can only raise it. A correction replaces it, as `correctPeersAfterFailedRead` does when it is
+   * storage that will not deliver. A new connection's reconciliation already announces what is out
+   * of memory as it is; the correction is for a peer that came back while this waited for the disk,
+   * whose reconciliation went out with the promise. Not a `load`: one already in flight for the id
+   * swallows it (`OutgoingLoadQueue.enqueue`).
+   *
+   * A core with listeners does not leave memory, and keeps its promise.
+   */
+  private async forgetUnpaidPromises(closed: PeerState) {
+    for (const id of closed.promisedContent) {
+      if (!this.isUnpaidPromise(id)) continue;
+
+      await this.waitForStorageSync(id);
+
+      if (!this.isUnpaidPromise(id)) continue;
+      if (!this.local.internalUnmountCoValue(id)) continue;
+
+      const current = this.peers[closed.id];
+      if (current && current !== closed && !current.closed) {
+        this.trySendToPeer(current, {
+          action: "known",
+          isCorrection: true,
+          ...this.local.getCoValue(id).knownState(),
+        });
+        current.trackToldKnownState(id);
+      }
+    }
+  }
+
+  /** Still short of a promise, and not because this node is reading it off its own disk. */
+  private isUnpaidPromise(id: RawCoID) {
+    const core = this.local.getCoValue(id);
+    return core.isStreaming() && !core.isWaitingForStorage();
   }
 
   removePeer(peerId: PeerID) {
@@ -1318,6 +1373,11 @@ export class SyncManager {
       }
     } else if (msg.expectContentUntil) {
       coValue.verified.setStreamingKnownState(msg.expectContentUntil);
+    }
+
+    if (peer && msg.expectContentUntil) {
+      // (DFP) Who promised it: if that connection ends unpaid, the promise has to go.
+      peer.promisedContent.add(msg.id);
     }
 
     // At this point the CoValue must be in memory, if not we have a bug
