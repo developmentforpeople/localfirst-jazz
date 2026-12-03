@@ -1,5 +1,39 @@
 # passkey-svelte
 
+## 0.0.209
+
+### Patch Changes
+
+- Updated dependencies [b13e956]
+- Updated dependencies [dc43d1d]
+  - jazz-tools@0.20.19
+
+## 0.0.208
+
+### Patch Changes
+
+- Updated dependencies [ab2e90b]
+- Updated dependencies [12b27e1]
+- Updated dependencies [1c6e9ff]
+- Updated dependencies [ab2e90b]
+  - jazz-tools@0.20.18
+
+## 0.0.207
+
+### Patch Changes
+
+- Updated dependencies [d26dccc]
+- Updated dependencies [6572f1f]
+- Updated dependencies [754df86]
+  - jazz-tools@0.20.17
+
+## 0.0.206
+
+### Patch Changes
+
+- Updated dependencies [f45aca2]
+  - jazz-tools@0.20.16
+
 ## 0.0.205
 
 ### Patch Changes

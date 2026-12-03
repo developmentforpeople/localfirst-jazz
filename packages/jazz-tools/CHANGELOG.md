@@ -1,5 +1,63 @@
 # jazz-tools
 
+## 0.20.19
+
+### Patch Changes
+
+- b13e956: Prevent unrecoverable session forking when a client crashes after transactions
+  were sent to the sync server but before they were persisted locally. Sessions
+  are now flagged while such a window is open, and the browser and React Native
+  session providers mint a fresh session instead of reusing a flagged one.
+- dc43d1d: Serialize Expo SQLite transactions at the connection level. The adapter is shared across providers/contexts, so concurrent storage clients could nest `BEGIN` statements on the same connection, causing "cannot start a transaction within a transaction" and "cannot rollback - no transaction is active" errors during storage reconciliation.
+- Updated dependencies [dc43d1d]
+- Updated dependencies [b13e956]
+  - cojson@0.20.19
+  - cojson-storage-indexeddb@0.20.19
+  - cojson-transport-ws@0.20.19
+
+## 0.20.18
+
+### Patch Changes
+
+- ab2e90b: Fix a Better Auth race condition where a slow `/get-session` request returning `null` after a successful sign-in would incorrectly log the user out. The client plugin now tracks an `authGeneration` counter, attaches it to `/get-session` requests via an `x-jazz-auth-generation` header, and ignores stale null responses whose generation no longer matches the current one.
+- 12b27e1: Add opt-in experimental clock synchronisation from server pings.
+- 1c6e9ff: Fix circularity issues when using CoMap `extend()` or `safeExtend()`
+- ab2e90b: Fix `createJazzContext` hanging when an account migration loads a `co.discriminatedUnion()` CoValue whose stored value matches no declared variant. The runtime discriminator now throws a dedicated `SchemaUnionNoMatchingVariantError` that `SubscriptionScope` catches and surfaces as `UNAVAILABLE`, so `load()` settles instead of hanging. Other instantiation errors (e.g. `CoVector` dimension mismatches) still throw loudly.
+- Updated dependencies [12b27e1]
+  - cojson@0.20.18
+  - cojson-transport-ws@0.20.18
+  - cojson-storage-indexeddb@0.20.18
+
+## 0.20.17
+
+### Patch Changes
+
+- d26dccc: Fix MCP docs server failing to use SQLite/FTS5 backend by preventing bundlers from stripping the `node:` prefix on `node:sqlite` imports.
+- 6572f1f: Add new co.snapshotRef() CoValue that abstracts away cursor-based snapshotting and allows snapshots of values to be seamlessly referenced
+- 754df86: Accept an options object `{ baseURL, valueHint? }` as the third argument to `createInviteLink`, matching the signature already used by the browser and React Native wrappers. The positional form `(value, role, baseURL, valueHint?)` is deprecated but still supported.
+  - cojson@0.20.17
+  - cojson-storage-indexeddb@0.20.17
+  - cojson-transport-ws@0.20.17
+
+## 0.20.16
+
+### Patch Changes
+
+- f45aca2: Add cursor-based time travel for CoValues
+
+  Introduces the ability to create cursors (frontier snapshots) on loaded CoValues and later reload them at that exact point in time. Cursors encode the full frontier state of a CoValue and its resolved children, enabling read-only historical views.
+  - Add `createCursor()` and `cursor` getter to CoValue instances
+  - Support loading CoValues by cursor via `load()` and `ensureLoaded()`
+  - Add `useCurrentCursor` option to capture the current state as a cursor
+  - Prevent mutations on cursor-loaded (time-travel) CoValues
+  - Validate cursor root ID and resolve query compatibility (subset check)
+
+- Updated dependencies [8b40b3a]
+- Updated dependencies [f45aca2]
+  - cojson@0.20.16
+  - cojson-storage-indexeddb@0.20.16
+  - cojson-transport-ws@0.20.16
+
 ## 0.20.15
 
 ### Patch Changes

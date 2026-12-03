@@ -5,7 +5,7 @@ import type {
   AuthSetPayload,
   JazzContextType,
 } from "jazz-tools";
-import type { jazzPlugin } from "./server.js";
+import type { JazzPluginSchema } from "./plugin-types.js";
 
 const SIGNUP_URLS = [
   "/sign-up",
@@ -13,6 +13,27 @@ const SIGNUP_URLS = [
   "/sign-in/oauth2",
   "/email-otp/send-verification-otp",
 ];
+
+type JazzPluginActions = {
+  jazz: {
+    setJazzContext: (context: JazzContextType<Account>) => void;
+    setAuthSecretStorage: (storage: AuthSecretStorage) => void;
+  };
+};
+
+type JazzServerPluginInference = JazzPluginSchema & {
+  id: "jazz-plugin";
+};
+
+type JazzPluginClient = Omit<
+  BetterAuthClientPlugin,
+  "getActions" | "$InferServerPlugin"
+> & {
+  $InferServerPlugin: JazzServerPluginInference;
+  getActions: (
+    ...args: Parameters<NonNullable<BetterAuthClientPlugin["getActions"]>>
+  ) => JazzPluginActions;
+};
 
 /**
  * @example
@@ -22,12 +43,14 @@ const SIGNUP_URLS = [
  * });
  * ```
  */
-export const jazzPluginClient = () => {
+export const jazzPluginClient = (): JazzPluginClient => {
   let jazzContext: JazzContextType<Account>;
   let authSecretStorage: AuthSecretStorage;
   let signOutUnsubscription: () => void;
+  let authGeneration = 0;
 
   const authenticateOnJazz = async (jazzAuth: AuthSetPayload) => {
+    authGeneration++;
     const parsedJazzAuth = {
       ...jazzAuth,
       secretSeed: jazzAuth.secretSeed
@@ -41,7 +64,7 @@ export const jazzPluginClient = () => {
 
   return {
     id: "jazz-plugin",
-    $InferServerPlugin: {} as ReturnType<typeof jazzPlugin>,
+    $InferServerPlugin: {} as JazzServerPluginInference,
     getActions: ($fetch, $store) => {
       return {
         jazz: {
@@ -89,6 +112,12 @@ export const jazzPluginClient = () => {
         name: "jazz-plugin",
         hooks: {
           async onRequest(context) {
+            if (context.url.toString().includes("/get-session")) {
+              context.headers.set(
+                "x-jazz-auth-generation",
+                String(authGeneration),
+              );
+            }
             if (
               SIGNUP_URLS.some((url) => context.url.toString().includes(url))
             ) {
@@ -123,7 +152,13 @@ export const jazzPluginClient = () => {
 
             if (context.request.url.toString().includes("/get-session")) {
               if (context.data === null) {
-                if (authSecretStorage.isAuthenticated === true) {
+                const requestAuthGeneration = Number(
+                  context.request.headers.get("x-jazz-auth-generation") ?? "0",
+                );
+                if (
+                  authSecretStorage.isAuthenticated === true &&
+                  requestAuthGeneration === authGeneration
+                ) {
                   console.info(
                     "Jazz is authenticated, but the session is null. Logging out",
                   );
@@ -174,5 +209,5 @@ export const jazzPluginClient = () => {
         },
       },
     ],
-  } satisfies BetterAuthClientPlugin;
+  } satisfies JazzPluginClient;
 };

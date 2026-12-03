@@ -105,6 +105,9 @@ export {
   createJazzContext,
   SessionProvider,
   MockSessionProvider,
+  type SessionDurabilityMarker,
+  makeDurabilityMarkerListener,
+  sessionDurabilityMarkerKey,
   type AuthResult,
   type Credentials,
   type JazzContextWithAccount,
@@ -128,6 +131,8 @@ export {
   type CoreAccountSchema as AnyAccountSchema,
   type ResolveQuery,
   type ResolveQueryStrict,
+  type CoValueCursor,
+  type LoadCoValueCursorOption,
 } from "./internal.js";
 
 export {
