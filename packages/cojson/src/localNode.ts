@@ -204,7 +204,7 @@ export class LocalNode {
       }
     }
 
-    if (!this.syncManager.isSyncedToServerPeers(id)) {
+    if (!this.syncManager.canLeaveMemory(id)) {
       return false;
     }
 

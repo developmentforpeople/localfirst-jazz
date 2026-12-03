@@ -20,6 +20,7 @@ import type {
   PendingContentSource,
   SyncMessage,
 } from "../sync.js";
+import { getDbPath } from "./testStorage.js";
 import { setupTestNode } from "./testUtils.js";
 
 const BLOCK_SIZE = 256 * 1024;
@@ -43,6 +44,10 @@ function pullLink(opts: {
   persistent?: boolean;
   paused?: boolean;
   fail?: (msg: NewContentMessage) => boolean;
+  /** Milliseconds each message takes on the link: a slow peer. */
+  delay?: number;
+  /** Called after each content message goes out. */
+  onContent?: () => void;
 }) {
   const toB = new ConnectedPeerChannel();
   const toA = new ConnectedPeerChannel();
@@ -83,7 +88,7 @@ function pullLink(opts: {
         if (!msg || closed) break;
         const bytes = sizeOf(msg);
         if (msg.action === "content") hold(bytes);
-        await sleep(0);
+        await sleep(opts.delay ?? 0);
         if (msg.action === "content") stats.heldBytes -= bytes;
         const record = {
           action: msg.action,
@@ -101,6 +106,7 @@ function pullLink(opts: {
         if (msg.action === "content") budget--;
         stats.sent.push(record);
         toB.push(clone(msg));
+        if (msg.action === "content") opts.onContent?.();
       }
     }
     sending = false;
@@ -178,8 +184,14 @@ async function setup(opts: Parameters<typeof pullLink>[0] = {}) {
   return { A: A.node, B: B.node, link, group };
 }
 
-async function writeBlock(node: LocalNode, group: any, seed: number) {
+async function writeBlock(
+  node: LocalNode,
+  group: any,
+  seed: number,
+  created?: (id: RawCoID) => void,
+) {
   const stream = group.createBinaryStream();
+  created?.(stream.id);
   stream.startBinaryStream({
     mimeType: "application/octet-stream",
     totalSizeBytes: BLOCK_SIZE,
@@ -326,8 +338,8 @@ describe("content pulled by the transport (DFP)", () => {
 
   test("a CoValue that left memory is served off disk without being mounted", async () => {
     TRANSACTION_CONFIG.MAX_RECOMMENDED_TX_SIZE = 16 * 1024;
-    // Not persistent: nothing keeps the block in memory until B has it, which is the case this
-    // path is for today.
+    // Not persistent, and B's answers held back: this checks the read alone. The persistent case,
+    // answers included, is the next describe.
     const { A, B, link, group } = await setup({
       paused: true,
       persistent: false,
@@ -340,8 +352,7 @@ describe("content pulled by the transport (DFP)", () => {
     expect(pending.has(block.id)).toBe(true);
 
     // Everything owed, pulled by hand: the block's pieces come off disk one at a time, and its
-    // core stays out of memory. (B's answers would mount it on A — that is step 2 of the plan —
-    // so they are only handed over afterwards.)
+    // core stays out of memory.
     const pieces: NewContentMessage[] = [];
     for (
       let piece = await pending.next();
@@ -360,5 +371,168 @@ describe("content pulled by the transport (DFP)", () => {
     }
     link.resume();
     expect(await waitUntil(() => hasAll(A, B, block.id))).toBe(true);
+  });
+});
+
+/**
+ * (DFP) A CoValue leaves memory once it is on disk, whether or not each peer has it yet: for a peer
+ * that pulls its content, what it is owed is read off disk when its link has room. Upstream kept it
+ * mounted until every persistent peer had it, and every intermediate `known` from the peer mounted
+ * it again.
+ */
+describe("a CoValue owed to a slow peer leaves memory once on disk (DFP)", () => {
+  const BLOCKS = 20;
+
+  function mountedSampler() {
+    const ids: RawCoID[] = [];
+    let node: LocalNode | undefined;
+    let peak = 0;
+    const sample = () => {
+      if (!node) return;
+      const mounted = ids.filter((id) => node!.peekCoValue(id)?.isAvailable());
+      peak = Math.max(peak, mounted.length);
+    };
+    return {
+      ids,
+      sample,
+      watch: (n: LocalNode) => {
+        node = n;
+      },
+      peak: () => peak,
+    };
+  }
+
+  test("twenty blocks written with a slow peer: at most one mounted during the whole delivery", async () => {
+    const mounted = mountedSampler();
+    const { A, B, group } = await setup({
+      delay: 2,
+      onContent: mounted.sample,
+    });
+    mounted.watch(A);
+
+    for (let i = 0; i < BLOCKS; i++) {
+      const block = await writeBlock(A, group, i, (id) => mounted.ids.push(id));
+      mounted.sample();
+      // On disk, owed to B: it can go. This is what the writer does after each block.
+      expect(block.core.unmount()).toBe(true);
+    }
+
+    expect(
+      await waitUntil(() => {
+        mounted.sample();
+        return mounted.ids.every((id) => hasAll(A, B, id));
+      }, 30_000),
+    ).toBe(true);
+    expect(mounted.peak()).toBe(1);
+  });
+
+  test("the same when the node restarts halfway and reconnects", async () => {
+    const filename = getDbPath();
+    const ctxA = setupTestNode();
+    await ctxA.addAsyncStorage({ ourName: "A", filename });
+    const B = setupTestNode();
+    B.addStorage({ ourName: "B" });
+    const first = pullLink({ paused: true });
+    ctxA.node.syncManager.addPeer(first.bOnA);
+    B.node.syncManager.addPeer(first.aOnB);
+    const group = ctxA.node.createGroup();
+    // The group first, so that what is counted below is blocks only.
+    first.step(1);
+    expect(await waitUntil(() => hasAll(ctxA.node, B.node, group.id))).toBe(
+      true,
+    );
+
+    const mounted = mountedSampler();
+    for (let i = 0; i < BLOCKS; i++) {
+      const block = await writeBlock(ctxA.node, group, i, (id) =>
+        mounted.ids.push(id),
+      );
+      expect(block.core.unmount()).toBe(true);
+    }
+
+    // Six whole blocks reach B (three pieces each), then A goes down with the rest owed. The cut
+    // is between blocks on purpose: a block B holds half of when A goes down is never completed,
+    // with or without this change, because B's `load` announces what it expects as had
+    // (`knownStateWithStreaming`). That is the receiving side, outside this test.
+    first.step(6 * Math.ceil(BLOCK_SIZE / PIECE));
+    await waitUntil(() => first.isIdle());
+    const onB = mounted.ids.filter(
+      (id) => B.node.getCoValue(id).knownState().header,
+    );
+    expect(onB.every((id) => hasAll(ctxA.node, B.node, id))).toBe(true);
+    expect(onB).toHaveLength(6);
+
+    const A = await ctxA.restart();
+    await ctxA.addAsyncStorage({ ourName: "A", filename });
+    mounted.watch(A);
+    const second = pullLink({ delay: 2, onContent: mounted.sample });
+    A.syncManager.addPeer(second.bOnA);
+    B.node.syncManager.addPeer(second.aOnB);
+
+    expect(
+      await waitUntil(() => {
+        mounted.sample();
+        return mounted.ids.every((id) => hasAll(A, B.node, id));
+      }, 30_000),
+    ).toBe(true);
+    expect(mounted.peak()).toBeLessThanOrEqual(1);
+  }, 40_000);
+
+  test("what is owed and not on disk yet stays in memory", async () => {
+    const { A, group } = await setup({ paused: true });
+    const map = group.createMap();
+    map.set("k", 1);
+    // Owed to B and still on its way to the disk: read off disk now, it would miss the write.
+    expect(map.core.unmount()).toBe(false);
+    await A.syncManager.waitForStorageSync(map.id);
+    expect(map.core.unmount()).toBe(true);
+  });
+
+  test("an id owed while out of memory settles into its own priority lane", async () => {
+    const filename = getDbPath();
+    const ctxA = setupTestNode();
+    await ctxA.addAsyncStorage({ ourName: "A", filename });
+    const B = setupTestNode();
+    B.addStorage({ ourName: "B" });
+    const first = pullLink({ paused: true });
+    ctxA.node.syncManager.addPeer(first.bOnA);
+    B.node.syncManager.addPeer(first.aOnB);
+    const group = ctxA.node.createGroup();
+    first.step(1);
+    expect(await waitUntil(() => hasAll(ctxA.node, B.node, group.id))).toBe(
+      true,
+    );
+    const blocks: RawCoID[] = [];
+    for (let i = 0; i < 2; i++) {
+      const block = await writeBlock(ctxA.node, group, i);
+      block.core.unmount();
+      blocks.push(block.id);
+    }
+
+    // After a restart the blocks are owed by id only, with no header to tell their priority.
+    const A = await ctxA.restart();
+    await ctxA.addAsyncStorage({ ourName: "A", filename });
+    const second = pullLink({});
+    second.step(0);
+    A.syncManager.addPeer(second.bOnA);
+    B.node.syncManager.addPeer(second.aOnB);
+    const pending = A.syncManager.peers["B"]!.pendingContent!;
+    expect(await waitUntil(() => blocks.every((id) => pending.has(id)))).toBe(
+      true,
+    );
+
+    // Something HIGH owed after them still goes first.
+    const other = A.createGroup();
+    expect(await waitUntil(() => pending.has(other.id))).toBe(true);
+    second.resume();
+    expect(
+      await waitUntil(
+        () =>
+          hasAll(A, B.node, other.id) &&
+          blocks.every((id) => hasAll(A, B.node, id)),
+      ),
+    ).toBe(true);
+    const order = second.sentContent().map((s) => s.id);
+    expect(order.indexOf(other.id)).toBeLessThan(order.indexOf(blocks[0]));
   });
 });

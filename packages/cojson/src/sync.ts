@@ -29,6 +29,7 @@ import type { StorageStreamingQueue } from "./queue/StorageStreamingQueue.js";
 import { OngoingStorageReconciliationTracker } from "./OngoingStorageReconciliationTracker.js";
 import { StorageReconciliationServerAckTracker } from "./StorageReconciliationAckTracker.js";
 import {
+  areCurrentSessionsInSyncWith,
   CoValueKnownState,
   knownStateFrom,
   KnownStateSessions,
@@ -579,8 +580,32 @@ export class SyncManager {
                     // This will add it back to the tracker and set up subscriptions
                     this.trackSyncState(coValueId);
 
-                    // Load the CoValue from storage (this will trigger sync if peers are connected)
                     const coValue = this.local.getCoValue(coValueId);
+
+                    // (DFP) Peers that pull their content need it owed, not mounted: what is on
+                    // disk is announced with a `load`, and their `known` answer makes it owed
+                    // (`handleKnownState`). Only the known state is read.
+                    const peers = this.getPersistentServerPeers(coValueId);
+                    if (
+                      peers.length > 0 &&
+                      peers.every((peer) => peer.pendingContent)
+                    ) {
+                      coValue.getKnownStateFromStorage((knownState) => {
+                        if (!knownState) {
+                          this.unsyncedTracker.removeAll(coValueId);
+                        } else {
+                          for (const peer of peers) {
+                            if (!peer.closed) {
+                              peer.sendLoadRequest(coValue, "low-priority");
+                            }
+                          }
+                        }
+                        resolve();
+                      });
+                      return;
+                    }
+
+                    // Load the CoValue from storage (this will trigger sync if peers are connected)
                     coValue.loadFromStorage((found) => {
                       if (!found) {
                         // CoValue could not be loaded from storage, stop tracking
@@ -1042,9 +1067,15 @@ export class SyncManager {
     } else if (coValue.isKnownStateAvailable()) {
       // Validate if content is missing before loading it from storage
       if (!this.syncState.isSynced(peer, msg.id)) {
-        this.local.loadCoValueCore(msg.id).then(() => {
-          this.sendNewContent(msg.id, peer);
-        });
+        if (peer.pendingContent) {
+          // (DFP) Owed, not mounted: the transport reads it off disk when it has room. Mounting it
+          // here remounted a whole block for every intermediate `known` of a slow peer.
+          peer.pendingContent.add(msg.id);
+        } else {
+          this.local.loadCoValueCore(msg.id).then(() => {
+            this.sendNewContent(msg.id, peer);
+          });
+        }
       }
     }
 
@@ -1687,6 +1718,35 @@ export class SyncManager {
     // The CoValue will be reloaded into memory and synced when a peer is added.
     return this.getPersistentServerPeers(id).every((peer) =>
       this.syncState.isSynced(peer, id),
+    );
+  }
+
+  /**
+   * (DFP) Whether `id` can leave memory with nothing lost or held up. Used by
+   * `LocalNode.internalUnmountCoValue`.
+   *
+   * Upstream waits until every persistent server peer has it (`isSyncedToServerPeers`), so a slow
+   * peer kept a CoValue mounted for as long as it took to receive it. A peer that pulls its content
+   * (`pendingContent`) does not need it mounted: what it is owed is computed when its transport has
+   * room, off disk if need be. For those the condition is the disk — what is in memory is stored —
+   * because a piece read off disk before the write lands would miss it and drop the id as paid. A
+   * peer that is pushed to (no `pullContent`) still keeps it in memory until it has it.
+   */
+  canLeaveMemory(id: RawCoID): boolean {
+    if (this.isSyncedToServerPeers(id)) return true;
+
+    const owed = this.getPersistentServerPeers(id).filter(
+      (peer) => !this.syncState.isSynced(peer, id),
+    );
+    if (owed.some((peer) => !peer.pendingContent)) return false;
+
+    const storage = this.local.storage;
+    if (!storage) return false;
+    const inMemory = this.local.getCoValue(id).knownState();
+    const stored = storage.getKnownState(id);
+    return (
+      (stored.header || !inMemory.header) &&
+      areCurrentSessionsInSyncWith(inMemory.sessions, stored.sessions)
     );
   }
 

@@ -23,7 +23,10 @@ import type {
  *
  * Order: strict priority (HIGH, MEDIUM, LOW, as `getPriorityFromHeader` labels them), first come
  * first served inside one. An id stays first in its lane until nothing is owed for it, so one
- * CoValue goes out whole before the next starts and the receiver mounts one at a time.
+ * CoValue goes out whole before the next starts and the receiver mounts one at a time. An id owed
+ * while it is out of memory has no header at hand, so no priority: it waits in HIGH and settles
+ * into its own lane with the first piece read for it, which goes out at once if nothing outranks
+ * it there.
  *
  * A message the transport could not deliver goes back: the peer's optimistic state is rolled back
  * to where the message started, so the next `next()` computes it again. There is no timer — the
@@ -52,8 +55,11 @@ export class PeerPendingContent {
     this.wake = pullContent(source);
   }
 
-  /** Something is owed for `id`. Owing it again changes nothing: the difference is taken later. */
-  add(id: RawCoID, priority: CoValuePriority) {
+  /**
+   * Something is owed for `id`. Owing it again changes nothing: the difference is taken later.
+   * Without `priority` (the CoValue is not in memory) it is learnt from the first piece read.
+   */
+  add(id: RawCoID, priority: CoValuePriority = CO_VALUE_PRIORITY.HIGH) {
     if (this.closed) return;
     this.note(id, priority);
     this.wake();
@@ -97,6 +103,12 @@ export class PeerPendingContent {
       if (!piece) {
         this.remove(id);
         continue;
+      }
+
+      if (piece.priority !== this.owed.get(id)) {
+        this.remove(id);
+        this.note(id, piece.priority);
+        if (this.first() !== id) continue;
       }
 
       this.peer.combineOptimisticWith(id, knownStateFromContent(piece));
