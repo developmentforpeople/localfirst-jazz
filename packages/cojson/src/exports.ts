@@ -68,7 +68,12 @@ import type { AgentID, RawCoID, SessionID } from "./ids.js";
 import type { JsonObject, JsonValue } from "./jsonValue.js";
 import type * as Media from "./media.js";
 import { isAccountRole } from "./permissions.js";
-import type { Peer, SyncMessage, SyncWhen } from "./sync.js";
+import type {
+  LocalStoreDurabilityListener,
+  Peer,
+  SyncMessage,
+  SyncWhen,
+} from "./sync.js";
 import {
   DisconnectedError,
   SyncManager,
@@ -76,7 +81,8 @@ import {
 } from "./sync.js";
 import { setSyncStateTrackingBatchDelay } from "./UnsyncedCoValuesTracker.js";
 import { emptyKnownState } from "./knownState.js";
-
+import type { CoValueFrontier } from "./knownState.js";
+import type { RawCoValueCursor } from "./cursor.js";
 import {
   getContentMessageSize,
   getTransactionSize,
@@ -216,7 +222,10 @@ export type {
   AvailableCoValueCore,
   PeerState,
   SyncWhen,
+  LocalStoreDurabilityListener,
   CoValueHeader,
+  CoValueFrontier,
+  RawCoValueCursor,
 };
 
 export * from "./storage/index.js";

@@ -74,7 +74,8 @@
       "form-data": ">=4.0.4",
       "happy-dom": ">=20.0.0",
       "rfc6902": ">=5.0.0",
-      "better-auth": "^1.4.7"
+      "better-auth": "^1.4.7",
+      "next": "catalog:next"
     },
     "onlyBuiltDependencies": [
       "@biomejs/biome",
@@ -92,7 +93,6 @@
       "msw",
       "react-native-nitro-modules",
       "sharp",
-      "wasm-pack",
       "workerd"
     ],
     "patchedDependencies": {

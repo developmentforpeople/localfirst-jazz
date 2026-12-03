@@ -1,5 +1,35 @@
 # cojson-transport-nodejs-ws
 
+## 0.20.19
+
+### Patch Changes
+
+- Updated dependencies [dc43d1d]
+- Updated dependencies [b13e956]
+  - cojson@0.20.19
+
+## 0.20.18
+
+### Patch Changes
+
+- 12b27e1: Add opt-in experimental clock synchronisation from server pings.
+- Updated dependencies [12b27e1]
+  - cojson@0.20.18
+
+## 0.20.17
+
+### Patch Changes
+
+- cojson@0.20.17
+
+## 0.20.16
+
+### Patch Changes
+
+- Updated dependencies [8b40b3a]
+- Updated dependencies [f45aca2]
+  - cojson@0.20.16
+
 ## 0.20.15
 
 ### Patch Changes

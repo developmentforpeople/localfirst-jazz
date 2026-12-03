@@ -1,4 +1,5 @@
 import { GarbageCollector } from "./GarbageCollector.js";
+import { ClockOffset } from "./ClockOffset.js";
 import type { CoID } from "./coValue.js";
 import type { RawCoValue } from "./coValue.js";
 import {
@@ -35,7 +36,13 @@ import { AgentSecret, CryptoProvider } from "./crypto/crypto.js";
 import { AgentID, RawCoID, SessionID, isAgentID, isRawCoID } from "./ids.js";
 import { logger } from "./logger.js";
 import { StorageAPI } from "./storage/index.js";
-import { Peer, PeerID, SyncManager, type SyncWhen } from "./sync.js";
+import {
+  Peer,
+  PeerID,
+  SyncManager,
+  type LocalStoreDurabilityListener,
+  type SyncWhen,
+} from "./sync.js";
 import { accountOrAgentIDfromSessionID } from "./typeUtils/accountOrAgentIDfromSessionID.js";
 import { expectGroup } from "./typeUtils/expectGroup.js";
 import { canBeBranched } from "./coValueCore/branching.js";
@@ -66,6 +73,9 @@ export class LocalNode {
   /** @category 3. Low-level */
   syncManager = new SyncManager(this);
 
+  readonly clockOffset = new ClockOffset();
+  #clockSyncEnabled: boolean;
+
   garbageCollector: GarbageCollector | undefined = undefined;
   crashed: Error | undefined = undefined;
 
@@ -78,6 +88,10 @@ export class LocalNode {
     crypto: CryptoProvider,
     public readonly syncWhen?: SyncWhen,
     enableFullStorageReconciliation?: boolean,
+    options?: {
+      experimental_clockSyncFromServerPings?: boolean;
+      onLocalStoreDurabilityChange?: LocalStoreDurabilityListener;
+    },
   ) {
     this.agentSecret = agentSecret;
     this.currentSessionID = currentSessionID;
@@ -85,6 +99,23 @@ export class LocalNode {
     if (enableFullStorageReconciliation) {
       this.syncManager.fullStorageReconciliationEnabled = true;
     }
+    this.#clockSyncEnabled =
+      options?.experimental_clockSyncFromServerPings ?? false;
+    this.syncManager.onLocalStoreDurabilityChange =
+      options?.onLocalStoreDurabilityChange;
+  }
+
+  stampNow(): number {
+    return this.#clockSyncEnabled
+      ? Date.now() + this.clockOffset.currentOffset()
+      : Date.now();
+  }
+
+  getClockOffsetDiagnostics(): { currentOffset: number; sampleCount: number } {
+    return {
+      currentOffset: this.clockOffset.currentOffset(),
+      sampleCount: this.clockOffset.sampleCount(),
+    };
   }
 
   enableGarbageCollector() {
@@ -276,6 +307,8 @@ export class LocalNode {
     syncWhen?: SyncWhen;
     storage?: StorageAPI;
     enableFullStorageReconciliation?: boolean;
+    experimental_clockSyncFromServerPings?: boolean;
+    onLocalStoreDurabilityChange?: LocalStoreDurabilityListener;
   }): RawAccount {
     const {
       crypto,
@@ -295,6 +328,11 @@ export class LocalNode {
       crypto,
       syncWhen,
       opts.enableFullStorageReconciliation,
+      {
+        experimental_clockSyncFromServerPings:
+          opts.experimental_clockSyncFromServerPings,
+        onLocalStoreDurabilityChange: opts.onLocalStoreDurabilityChange,
+      },
     );
 
     if (opts.storage) {
@@ -342,6 +380,8 @@ export class LocalNode {
     initialAgentSecret = crypto.newRandomAgentSecret(),
     storage,
     enableFullStorageReconciliation,
+    experimental_clockSyncFromServerPings,
+    onLocalStoreDurabilityChange,
   }: {
     creationProps: { name: string };
     peers?: Peer[];
@@ -351,6 +391,8 @@ export class LocalNode {
     initialAgentSecret?: AgentSecret;
     storage?: StorageAPI;
     enableFullStorageReconciliation?: boolean;
+    experimental_clockSyncFromServerPings?: boolean;
+    onLocalStoreDurabilityChange?: LocalStoreDurabilityListener;
   }): Promise<{
     node: LocalNode;
     accountID: RawAccountID;
@@ -364,6 +406,8 @@ export class LocalNode {
       syncWhen,
       storage,
       enableFullStorageReconciliation,
+      experimental_clockSyncFromServerPings,
+      onLocalStoreDurabilityChange,
     });
     const node = account.core.node;
 
@@ -410,6 +454,8 @@ export class LocalNode {
     migration,
     storage,
     enableFullStorageReconciliation,
+    experimental_clockSyncFromServerPings,
+    onLocalStoreDurabilityChange,
   }: {
     accountID: RawAccountID;
     accountSecret: AgentSecret;
@@ -420,6 +466,8 @@ export class LocalNode {
     migration?: RawAccountMigration<AccountMeta>;
     storage?: StorageAPI;
     enableFullStorageReconciliation?: boolean;
+    experimental_clockSyncFromServerPings?: boolean;
+    onLocalStoreDurabilityChange?: LocalStoreDurabilityListener;
   }): Promise<LocalNode> {
     try {
       const expectedAgentID = crypto.getAgentID(accountSecret);
@@ -430,6 +478,10 @@ export class LocalNode {
         crypto,
         syncWhen,
         enableFullStorageReconciliation,
+        {
+          experimental_clockSyncFromServerPings,
+          onLocalStoreDurabilityChange,
+        },
       );
 
       if (storage) {

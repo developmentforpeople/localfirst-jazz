@@ -2,10 +2,7 @@ import { UpDownCounter, ValueType, metrics } from "@opentelemetry/api";
 import type { PeerState } from "../PeerState.js";
 import type { RawCoValue } from "../coValue.js";
 import type { LoadMode } from "../queue/OutgoingLoadQueue.js";
-import {
-  RawAccount,
-  type ControlledAccountOrAgent,
-} from "../coValues/account.js";
+import { type ControlledAccountOrAgent } from "../coValues/account.js";
 import type { RawGroup } from "../coValues/group.js";
 import { CO_VALUE_LOADING_CONFIG } from "../config.js";
 import { coreToCoValue } from "../coreToCoValue.js";
@@ -53,6 +50,7 @@ import { decryptTransactionChangesAndMeta } from "./decryptTransactionChangesAnd
 import {
   cloneKnownState,
   combineKnownStateSessions,
+  CoValueFrontier,
   CoValueKnownState,
   emptyKnownState,
   isKnownStateSubsetOf,
@@ -794,6 +792,13 @@ export class CoValueCore {
   }
 
   /**
+   * Returns a new frontier object from the CoValue's known state
+   */
+  frontier(): CoValueFrontier {
+    return { ...this.knownState().sessions };
+  }
+
+  /**
    * Returns a known state message to signal to the peer that the coValue doesn't need to be synced anymore
    *
    * Implemented to be backward compatible with clients that don't support deleted coValues
@@ -1343,7 +1348,7 @@ export class CoValueCore {
         keyID,
         keySecret,
         meta,
-        madeAt ?? Date.now(),
+        madeAt ?? this.node.stampNow(),
       );
     } else {
       result = this.verified.makeNewTrustingTransaction(
@@ -1351,7 +1356,7 @@ export class CoValueCore {
         signerAgent,
         changes,
         meta,
-        madeAt ?? Date.now(),
+        madeAt ?? this.node.stampNow(),
       );
     }
 

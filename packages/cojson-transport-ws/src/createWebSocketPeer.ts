@@ -23,6 +23,10 @@ export type CreateWebSocketPeerOpts = {
   meter?: Meter;
   enablePingDelayLogs?: boolean;
   pingDelayLogsData?: Record<string, string | number>;
+  onPingReceived?: (sample: {
+    serverTime: number;
+    localReceiveTime: number;
+  }) => void;
 };
 
 function createPingTimeoutListener(
@@ -110,6 +114,7 @@ export function createWebSocketPeer({
   meta,
   enablePingDelayLogs = false,
   pingDelayLogsData = {},
+  onPingReceived,
 }: CreateWebSocketPeerOpts): Peer {
   const meterProvider = meter ?? metrics.getMeter("cojson-transport-ws");
 
@@ -131,8 +136,7 @@ export function createWebSocketPeer({
   function cleanup() {
     websocket.removeEventListener("message", handleIncomingMsg);
     websocket.removeEventListener("close", handleClose);
-    // Only some WebSocket implementations emit the error event, so we need to do casting to any to avoid type errors
-    websocket.removeEventListener("error" as any, handleError);
+    websocket.removeEventListener("error", handleError);
     pingTimeoutListener.clear();
     outgoing.drain();
   }
@@ -152,8 +156,7 @@ export function createWebSocketPeer({
   }
 
   websocket.addEventListener("close", handleClose);
-  // Only some WebSocket implementations emit the error event, so we need to do casting to any to avoid type errors
-  websocket.addEventListener("error" as any, handleError);
+  websocket.addEventListener("error", handleError);
 
   const pingTimeoutListener = createPingTimeoutListener(
     expectPings,
@@ -209,12 +212,19 @@ export function createWebSocketPeer({
         continue;
       }
 
-      if (enablePingDelayLogs && "time" in msg) {
-        logger.info("Ping delay", {
-          delay: Math.max(0, Date.now() - msg.time),
-          server: msg.dc,
-          ...pingDelayLogsData,
+      if ("time" in msg) {
+        onPingReceived?.({
+          serverTime: msg.time,
+          localReceiveTime: Date.now(),
         });
+
+        if (enablePingDelayLogs) {
+          logger.info("Ping delay", {
+            delay: Math.max(0, Date.now() - msg.time),
+            server: msg.dc,
+            ...pingDelayLogsData,
+          });
+        }
       }
 
       if ("action" in msg) {

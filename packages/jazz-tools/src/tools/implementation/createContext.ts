@@ -23,6 +23,10 @@ import {
 import { AuthCredentials, NewAccountProps } from "../types.js";
 import { activeAccountContext } from "./activeAccountContext.js";
 import { AnonymousJazzAgent } from "./anonymousJazzAgent.js";
+import {
+  type SessionDurabilityMarker,
+  makeDurabilityMarkerListener,
+} from "./sessionDurabilityMarker.js";
 
 export type Credentials = {
   accountID: ID<Account>;
@@ -38,9 +42,17 @@ export interface SessionProvider {
     accountID: ID<Account>,
     sessionID: SessionID,
   ) => Promise<{ sessionDone: () => void }>;
+  /**
+   * When present, the context marks sessions as unsafe-to-reuse while they
+   * have transactions sent to a sync server but not yet persisted locally,
+   * and the provider must skip marked sessions in acquireSession.
+   */
+  durabilityMarker?: SessionDurabilityMarker;
 }
 
 export class MockSessionProvider implements SessionProvider {
+  durabilityMarker?: SessionDurabilityMarker;
+
   async acquireSession(
     accountID: ID<Account>,
     crypto: CryptoProvider,
@@ -118,6 +130,7 @@ export async function createJazzContextFromExistingCredentials<
   sessionProvider,
   onLogOut,
   asActiveAccount,
+  experimental_clockSyncFromServerPings,
 }: {
   credentials: Credentials;
   peers: Peer[];
@@ -128,11 +141,24 @@ export async function createJazzContextFromExistingCredentials<
   onLogOut?: () => void;
   storage?: StorageAPI;
   asActiveAccount: boolean;
+  experimental_clockSyncFromServerPings?: boolean;
 }): Promise<JazzContextWithAccount<InstanceOfSchema<S>>> {
   const { sessionID, sessionDone } = await sessionProvider.acquireSession(
     credentials.accountID,
     crypto,
   );
+
+  // Defense in depth: acquireSession implementations must never return a
+  // session that is still marked unsafe to reuse (see SessionProvider docs)
+  if (
+    sessionProvider.durabilityMarker &&
+    (await sessionProvider.durabilityMarker.isSet(sessionID))
+  ) {
+    console.warn(
+      "Session provider returned a session still marked unsafe to reuse; a crash may fork it",
+      sessionID,
+    );
+  }
 
   const CurrentAccountSchema =
     PropsAccountSchema ?? (RegisteredSchemas["Account"] as unknown as S);
@@ -149,6 +175,10 @@ export async function createJazzContextFromExistingCredentials<
     crypto,
     storage,
     enableFullStorageReconciliation: !!storage,
+    experimental_clockSyncFromServerPings,
+    onLocalStoreDurabilityChange: makeDurabilityMarkerListener(
+      sessionProvider.durabilityMarker,
+    ),
     migration: async (rawAccount, _node, creationProps) => {
       const account = AccountClass.fromRaw(rawAccount) as InstanceOfSchema<S>;
       if (asActiveAccount) {
@@ -193,6 +223,7 @@ export async function createJazzContextForNewAccount<
   onLogOut,
   storage,
   sessionProvider,
+  experimental_clockSyncFromServerPings,
 }: {
   creationProps: { name: string };
   initialAgentSecret?: AgentSecret;
@@ -203,6 +234,7 @@ export async function createJazzContextForNewAccount<
   onLogOut?: () => Promise<void>;
   storage?: StorageAPI;
   sessionProvider: SessionProvider;
+  experimental_clockSyncFromServerPings?: boolean;
 }): Promise<JazzContextWithAccount<InstanceOfSchema<S>>> {
   const CurrentAccountSchema =
     PropsAccountSchema ?? (RegisteredSchemas["Account"] as unknown as S);
@@ -218,6 +250,10 @@ export async function createJazzContextForNewAccount<
     initialAgentSecret,
     storage,
     enableFullStorageReconciliation: !!storage,
+    experimental_clockSyncFromServerPings,
+    onLocalStoreDurabilityChange: makeDurabilityMarkerListener(
+      sessionProvider.durabilityMarker,
+    ),
     migration: async (rawAccount, _node, creationProps) => {
       const account = AccountClass.fromRaw(rawAccount) as InstanceOfSchema<S>;
       activeAccountContext.set(account);
@@ -263,6 +299,7 @@ export async function createJazzContext<
   sessionProvider: SessionProvider;
   authSecretStorage: AuthSecretStorage;
   storage?: StorageAPI;
+  experimental_clockSyncFromServerPings?: boolean;
 }) {
   const crypto = options.crypto;
 
@@ -294,6 +331,8 @@ export async function createJazzContext<
       },
       storage: options.storage,
       asActiveAccount: true,
+      experimental_clockSyncFromServerPings:
+        options.experimental_clockSyncFromServerPings,
     });
   } else {
     const secretSeed = options.crypto.newRandomSecretSeed();
@@ -318,6 +357,8 @@ export async function createJazzContext<
         await authSecretStorage.clearWithoutNotify();
       },
       storage: options.storage,
+      experimental_clockSyncFromServerPings:
+        options.experimental_clockSyncFromServerPings,
     });
 
     if (!options.newAccountProps) {
@@ -341,11 +382,13 @@ export function createAnonymousJazzContext({
   syncWhen,
   crypto,
   storage,
+  experimental_clockSyncFromServerPings,
 }: {
   peers: Peer[];
   syncWhen?: SyncWhen;
   crypto: CryptoProvider;
   storage?: StorageAPI;
+  experimental_clockSyncFromServerPings?: boolean;
 }): JazzContextWithAgent {
   const agentSecret = crypto.newRandomAgentSecret();
 
@@ -355,6 +398,7 @@ export function createAnonymousJazzContext({
     crypto,
     syncWhen,
     !!storage,
+    { experimental_clockSyncFromServerPings },
   );
 
   for (const peer of peers) {

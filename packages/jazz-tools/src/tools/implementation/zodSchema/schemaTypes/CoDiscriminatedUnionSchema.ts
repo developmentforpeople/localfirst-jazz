@@ -14,6 +14,7 @@ import {
   SubscribeCallback,
   SubscribeListenerOptions,
   coOptionalDefiner,
+  LoadCoValueCursorOption,
 } from "../../../internal.js";
 import { z } from "../zodReExport.js";
 import { CoOptionalSchema } from "./CoOptionalSchema.js";
@@ -107,6 +108,7 @@ export class CoDiscriminatedUnionSchema<
       loadAs?: Account | AnonymousJazzAgent;
       skipRetry?: boolean;
       unstable_branch?: BranchDefinition;
+      cursor?: LoadCoValueCursorOption;
     },
   ): Promise<
     Settled<

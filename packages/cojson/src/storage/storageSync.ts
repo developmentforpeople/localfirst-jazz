@@ -169,7 +169,7 @@ export class StorageApiSync implements StorageAPI {
 
       if (lastSignature?.signature !== sessionRow.lastSignature) {
         signatures.push({
-          idx: sessionRow.lastIdx,
+          idx: sessionRow.lastIdx - 1,
           signature: sessionRow.lastSignature,
         });
       }
@@ -315,8 +315,18 @@ export class StorageApiSync implements StorageAPI {
     pushCallback(contentMessage);
   }
 
-  store(msg: NewContentMessage, correctionCallback: CorrectionCallback) {
-    return this.storeSingle(msg, correctionCallback);
+  store(
+    msg: NewContentMessage,
+    correctionCallback: CorrectionCallback,
+    done?: () => void,
+  ) {
+    const success = this.storeSingle(msg, correctionCallback);
+
+    if (success) {
+      done?.();
+    }
+
+    return success;
   }
 
   /**
