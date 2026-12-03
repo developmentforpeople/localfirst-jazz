@@ -41,7 +41,39 @@ export class StorageKnownState {
     this.knownStates.set(id, knownState);
   }
 
+  /**
+   * (DFP) Who wants to hear that storage holds more of `id` without keeping it in memory: a
+   * subscription to the CoValue would stop it leaving memory, and a file in blocks is meant to go
+   * through one block at a time. Unlike `waitForSyncRequests`, these outlive the CoValue's unmount
+   * (`deleteKnownState`): the blocks of a file being received come and go many times while the
+   * file is on screen. Only `clear()`, on close, drops them.
+   */
+  updateListeners = new Map<
+    string,
+    Set<(knownState: CoValueKnownState) => void>
+  >();
+
+  onUpdate(
+    id: string,
+    listener: (knownState: CoValueKnownState) => void,
+  ): () => void {
+    const listeners = this.updateListeners.get(id) || new Set();
+    this.updateListeners.set(id, listeners);
+    listeners.add(listener);
+
+    return () => {
+      listeners.delete(listener);
+      if (listeners.size === 0 && this.updateListeners.get(id) === listeners) {
+        this.updateListeners.delete(id);
+      }
+    };
+  }
+
   handleUpdate(id: string, knownState: CoValueKnownState) {
+    for (const listener of this.updateListeners.get(id) || []) {
+      listener(knownState);
+    }
+
     const requests = this.waitForSyncRequests.get(id);
 
     if (!requests) {
@@ -102,6 +134,7 @@ export class StorageKnownState {
   clear() {
     this.knownStates.clear();
     this.waitForSyncRequests.clear();
+    this.updateListeners.clear();
   }
 }
 

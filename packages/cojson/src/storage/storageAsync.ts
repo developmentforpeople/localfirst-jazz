@@ -64,6 +64,13 @@ export class StorageApiAsync implements StorageAPI {
     return this.knownStates.getKnownState(id);
   }
 
+  onKnownStateUpdate(
+    id: string,
+    listener: (knownState: CoValueKnownState) => void,
+  ): () => void {
+    return this.knownStates.onUpdate(id, listener);
+  }
+
   loadKnownState(
     id: string,
     callback: (knownState: CoValueKnownState | undefined) => void,

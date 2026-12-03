@@ -78,6 +78,15 @@ export interface StorageAPI {
   waitForSync(id: string, coValue: CoValueCore): Promise<void>;
 
   /**
+   * (DFP) Calls `listener` with what storage holds of `id` each time it stores more, whether `id` is
+   * in memory or not. Returns the unsubscribe. See `StorageKnownState.onUpdate`.
+   */
+  onKnownStateUpdate(
+    id: string,
+    listener: (knownState: CoValueKnownState) => void,
+  ): () => void;
+
+  /**
    * Track multiple sync status updates.
    * Does not guarantee the updates will be applied in order, so only one
    * update per CoValue ID + Peer ID combination should be tracked at a time.
