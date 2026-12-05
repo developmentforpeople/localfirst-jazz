@@ -1,0 +1,288 @@
+/**
+ * (DFP) `Peer.serves`: a peer this node shares only part of its data with.
+ *
+ * The mesh of dfp-mono-repo shares a file with another account over the same link that, between
+ * two devices of one account, carries everything. Its peer of somebody else is a `client`, which
+ * already closes the join sweep and the pushes of what it never asked for, but three doors stay
+ * open: it gets anything it names by id (`load`), anything it names in a `known` (the pending
+ * queue reads it off disk without mounting it), and a write to anything it is subscribed to,
+ * even after sharing ends — the subscription a `load` leaves is one the protocol cannot undo.
+ * `serves` closes the three, and on the other side the same peer is asked for a CoValue only
+ * after storage and every server said they do not have it.
+ */
+import { describe, expect, test } from "vitest";
+
+import type { RawCoID } from "../ids.js";
+import type { LocalNode } from "../localNode.js";
+import { ConnectedPeerChannel, connectedPeers } from "../streamUtils.js";
+import type {
+  NewContentMessage,
+  PendingContentSource,
+  Peer,
+  SyncMessage,
+} from "../sync.js";
+import { setupTestNode, waitFor } from "./testUtils.js";
+
+const clone = <T>(msg: T): T => JSON.parse(JSON.stringify(msg));
+const tick = () => new Promise((resolve) => setTimeout(resolve, 50));
+
+/**
+ * One direction of a link. With `pull`, cojson owes content by id (`pullContent`) and nothing
+ * goes out until `drain()`, which is how the trystero adapter works; without it, it is pushed.
+ */
+function direction(to: ConnectedPeerChannel, pull: boolean) {
+  const sent: SyncMessage[] = [];
+  let source: PendingContentSource | undefined;
+  const deliver = (msg: SyncMessage) => {
+    sent.push(clone(msg));
+    queueMicrotask(() => to.push(clone(msg)));
+  };
+  const outgoing: Peer["outgoing"] = {
+    push(msg) {
+      if (msg === "Disconnected") return;
+      deliver(msg);
+    },
+    close() {},
+    onClose() {},
+    ...(pull
+      ? {
+          pullContent(s: PendingContentSource) {
+            source = s;
+            return () => {};
+          },
+        }
+      : {}),
+  };
+  return {
+    outgoing,
+    sent,
+    contentIds: () =>
+      sent
+        .filter((msg): msg is NewContentMessage => msg.action === "content")
+        .map((msg) => msg.id),
+    async drain() {
+      let msg: NewContentMessage | undefined;
+      while ((msg = await source?.next())) deliver(msg);
+    },
+  };
+}
+
+/**
+ * A and B linked as `client`s of each other, each serving the other only what is in its set —
+ * live, so a test can end the sharing by taking an id out.
+ */
+function partialLink(
+  a: LocalNode,
+  b: LocalNode,
+  opts: { pull?: boolean } = {},
+) {
+  const toA = new ConnectedPeerChannel();
+  const toB = new ConnectedPeerChannel();
+  const aToB = direction(toB, opts.pull ?? false);
+  const bToA = direction(toA, opts.pull ?? false);
+  const sharedByA = new Set<RawCoID>();
+  const sharedByB = new Set<RawCoID>();
+
+  const bOnA: Peer = {
+    id: "B",
+    role: "client",
+    persistent: false,
+    incoming: toA,
+    outgoing: aToB.outgoing,
+    serves: (coValue) => sharedByA.has(coValue.id),
+  };
+  const aOnB: Peer = {
+    id: "A",
+    role: "client",
+    persistent: false,
+    incoming: toB,
+    outgoing: bToA.outgoing,
+    serves: (coValue) => sharedByB.has(coValue.id),
+  };
+  a.syncManager.addPeer(bOnA, true);
+  b.syncManager.addPeer(aOnB, true);
+
+  return { aToB, bToA, sharedByA, sharedByB, toA };
+}
+
+/** `node` with another node as one of its own: a `server` it loads from. */
+function ownServer(node: LocalNode, server: LocalNode, name: string) {
+  const [toServer, toNode] = connectedPeers(`${name}-server`, `${name}-node`, {
+    peer1role: "server",
+    peer2role: "client",
+  });
+  const asked: RawCoID[] = [];
+  const push = toServer.outgoing.push;
+  toServer.outgoing.push = (msg) => {
+    if (typeof msg === "object" && msg.action === "load") asked.push(msg.id);
+    return push.call(toServer.outgoing, msg);
+  };
+  node.syncManager.addPeer(toServer);
+  server.syncManager.addPeer(toNode);
+  return { asked };
+}
+
+/** A shares `shared` (a map, with its group) and keeps `secret` (another map) to itself. */
+function sharedAndSecret(A: LocalNode) {
+  const group = A.createGroup();
+  const shared = group.createMap();
+  shared.set("hello", "world", "trusting");
+  const secretGroup = A.createGroup();
+  const secret = secretGroup.createMap();
+  secret.set("not", "yours", "trusting");
+  return { group, shared, secret, secretGroup };
+}
+
+describe("Peer.serves", () => {
+  test("a load is answered with what it approves and «not found» for the rest", async () => {
+    const A = setupTestNode().node;
+    const B = setupTestNode().node;
+    const { group, shared, secret, secretGroup } = sharedAndSecret(A);
+    const link = partialLink(A, B);
+    link.sharedByA.add(group.id).add(shared.id);
+
+    const got = await B.load(shared.id, true);
+    expect(got === "unavailable" ? got : got.get("hello")).toBe("world");
+    expect(await B.load(secret.id, true)).toBe("unavailable");
+    // Asked once: a «not found» ends the round instead of starting another.
+    const asked = link.bToA.sent.filter(
+      (msg) => msg.action === "load" && msg.id === secret.id,
+    );
+    expect(asked).toHaveLength(1);
+
+    expect(link.aToB.contentIds()).not.toContain(secret.id);
+    expect(link.aToB.contentIds()).not.toContain(secretGroup.id);
+  });
+
+  test("dependencies are judged one by one", async () => {
+    const A = setupTestNode().node;
+    const B = setupTestNode().node;
+    const { group, shared } = sharedAndSecret(A);
+    const link = partialLink(A, B);
+    link.sharedByA.add(shared.id); // the map, not its group
+
+    // Without its group the map never finishes loading on B: what matters is what travelled.
+    void B.load(shared.id, true).catch(() => undefined);
+    await tick();
+
+    expect(link.aToB.contentIds()).toContain(shared.id);
+    expect(link.aToB.contentIds()).not.toContain(group.id);
+  });
+
+  test("a refused load does not ask this node's own peers on its behalf", async () => {
+    const A = setupTestNode().node;
+    const B = setupTestNode().node;
+    const S = setupTestNode().node;
+    const onlyOnS = S.createGroup().createMap();
+    const own = ownServer(A, S, "A");
+    partialLink(A, B);
+
+    expect(await B.load(onlyOnS.id, true)).toBe("unavailable");
+    await tick();
+
+    expect(own.asked).not.toContain(onlyOnS.id);
+  });
+
+  test("a write stops reaching it once sharing ends, subscription or not", async () => {
+    const A = setupTestNode().node;
+    const B = setupTestNode().node;
+    const { group, shared } = sharedAndSecret(A);
+    const link = partialLink(A, B);
+    link.sharedByA.add(group.id).add(shared.id);
+    const onB = await B.load(shared.id, true);
+    if (onB === "unavailable") throw new Error("not loaded");
+
+    shared.set("while", "shared", "trusting");
+    await waitFor(() => onB.get("while") === "shared");
+
+    link.sharedByA.delete(shared.id);
+    const before = link.aToB.contentIds().length;
+    shared.set("after", "sharing", "trusting");
+    await tick();
+
+    expect(link.aToB.contentIds().length).toBe(before);
+    expect(onB.get("after")).toBeUndefined();
+  });
+
+  test("naming an id in a `known` gets nothing, even what sits on disk unmounted", async () => {
+    const first = setupTestNode();
+    first.addStorage({ ourName: "A" });
+    const { group, shared, secret } = sharedAndSecret(first.node);
+    await tick();
+    const storage = first.node.storage!;
+    const A = first.spawnNewSession().node;
+    A.setStorage(storage);
+    const B = setupTestNode().node;
+
+    // On disk, known but not mounted: the state the pending queue reads off disk without mounting.
+    for (const id of [secret.id, shared.id]) {
+      await new Promise((resolve) =>
+        A.getCoValue(id).getKnownStateFromStorage(resolve),
+      );
+      expect(A.getCoValue(id).loadingState).toBe("onlyKnownState");
+    }
+
+    const link = partialLink(A, B, { pull: true });
+    link.sharedByA.add(group.id).add(shared.id);
+    for (const id of [secret.id, shared.id]) {
+      link.toA.push({ action: "known", id, header: false, sessions: {} });
+    }
+    await tick();
+    await link.aToB.drain();
+
+    expect(link.aToB.contentIds()).not.toContain(secret.id);
+    expect(link.aToB.contentIds()).toContain(shared.id);
+  });
+
+  test("what was owed is judged again when the transport takes it", async () => {
+    const A = setupTestNode().node;
+    const B = setupTestNode().node;
+    const { group, shared } = sharedAndSecret(A);
+    const link = partialLink(A, B, { pull: true });
+    link.sharedByA.add(group.id).add(shared.id);
+    link.toA.push({
+      action: "load",
+      id: shared.id,
+      header: false,
+      sessions: {},
+    });
+    await tick();
+
+    link.sharedByA.delete(shared.id);
+    await link.aToB.drain();
+
+    expect(link.aToB.contentIds()).not.toContain(shared.id);
+  });
+
+  describe("asked last", () => {
+    test("what one of my own has never reaches it", async () => {
+      const A = setupTestNode().node;
+      const B = setupTestNode().node;
+      const S = setupTestNode().node;
+      const mine = S.createGroup().createMap();
+      mine.set("mine", "only", "trusting");
+      ownServer(B, S, "B");
+      const link = partialLink(A, B);
+
+      expect(await B.load(mine.id, true)).not.toBe("unavailable");
+
+      const askedA = link.bToA.sent.map((msg) => "id" in msg && msg.id);
+      expect(askedA).not.toContain(mine.id);
+    });
+
+    test("what none of my own has comes from it, after they said no", async () => {
+      const A = setupTestNode().node;
+      const B = setupTestNode().node;
+      const S = setupTestNode().node;
+      const { group, shared } = sharedAndSecret(A);
+      const own = ownServer(B, S, "B");
+      const link = partialLink(A, B);
+      link.sharedByA.add(group.id).add(shared.id);
+
+      const got = await B.load(shared.id, true);
+
+      expect(got === "unavailable" ? got : got.get("hello")).toBe("world");
+      expect(own.asked).toContain(shared.id);
+    });
+  });
+});

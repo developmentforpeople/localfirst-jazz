@@ -586,6 +586,9 @@ export class LocalNode {
         return coValue;
       }
 
+      const partialPeers =
+        this.syncManager.getPartialPeers(skipLoadingFromPeer);
+
       if (
         coValue.loadingState === "unknown" ||
         coValue.loadingState === "unavailable" ||
@@ -597,13 +600,23 @@ export class LocalNode {
         if (!this.storage && peers.length === 0) {
           // Flags the coValue as unavailable
           coValue.markNotFoundInPeer("storage");
-          return coValue;
+          // (DFP) Nothing of my own to ask: straight to the partial-sharing peers, if any.
+          if (partialPeers.length === 0) return coValue;
+        } else {
+          coValue.load(peers);
         }
-
-        coValue.load(peers);
       }
 
-      const result = await coValue.waitForAvailableOrUnavailable();
+      let result = await coValue.waitForAvailableOrUnavailable();
+
+      // (DFP) Mine first: a partial-sharing peer (`Peer.serves`) hears of an id only once storage
+      // and every server said they do not have it, and in the same round: no wait in between,
+      // the answers are what moves it on.
+      if (!result.isAvailable() && partialPeers.length > 0) {
+        coValue.loadFromPeers(partialPeers);
+        result = await coValue.waitForAvailableOrUnavailable();
+      }
+
       if (
         result.isAvailable() ||
         skipRetry ||

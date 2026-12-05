@@ -156,10 +156,38 @@ export interface Peer {
    * symmetric (an upstream sync server, a relay) still get it, as upstream does.
    */
   symmetric?: boolean;
+  /**
+   * (DFP) A peer this node shares only PART of its data with, in both directions. It is told
+   * nothing about a CoValue unless `serves` approves it: no content, no dependency, no known
+   * state, whether it asked (`load`, `known`) or not (a local write, the pending-content queue).
+   * And it is asked for a CoValue only after storage and every `server` peer said they do not
+   * have it, so the ids this node misses of its own do not reach it while someone of its own
+   * still might answer.
+   *
+   * It is called only with an available CoValue, whose owner and the owner's parent groups
+   * storage loads first as dependencies. Answer `false` for anything you cannot decide: refusing
+   * costs a gap that the next known-state exchange repairs, serving cannot be taken back.
+   * Read live, like `persistent`, so a change of answer needs no new descriptor.
+   *
+   * Meant for a `client` peer: a `server` gets the join sweep and every write pushed, which is
+   * the opposite of sharing part.
+   */
+  serves?: (coValue: CoValueCore) => boolean;
 }
 
 function isPersistentServerPeer(peer: Peer | PeerState): boolean {
   return peer.role === "server" && (peer.persistent ?? false);
+}
+
+/**
+ * (DFP) Whether this node must tell `peer` nothing about `coValue`: it is a partial-sharing peer
+ * (`Peer.serves`) and either the CoValue is not mounted, so there is nothing to judge it by, or
+ * `serves` turns it down.
+ */
+function refuses(peer: PeerState, coValue: CoValueCore): boolean {
+  const serves = peer.serves;
+  if (!serves) return false;
+  return !coValue.isAvailable() || !serves(coValue);
 }
 
 export type ServerPeerSelector = (
@@ -250,6 +278,20 @@ export class SyncManager {
     return this.serverPeerSelector
       ? this.serverPeerSelector(id, serverPeers)
       : serverPeers;
+  }
+
+  /**
+   * (DFP) The partial-sharing peers (`Peer.serves`) that are not servers, which
+   * `LocalNode.loadCoValueCore` asks only after storage and the servers. A server is asked
+   * with the servers already.
+   */
+  getPartialPeers(excludePeerId?: PeerID): PeerState[] {
+    return Object.values(this.peers).filter(
+      (peer) =>
+        peer.serves !== undefined &&
+        peer.role !== "server" &&
+        peer.id !== excludePeerId,
+    );
   }
 
   getPersistentServerPeers(id: RawCoID): PeerState[] {
@@ -343,6 +385,11 @@ export class SyncManager {
     const coValue = this.local.getCoValue(id);
 
     if (!coValue.isAvailable()) {
+      return;
+    }
+
+    // (DFP) Each dependency is judged on its own, by the recursion below.
+    if (refuses(peer, coValue)) {
       return;
     }
 
@@ -983,6 +1030,15 @@ export class SyncManager {
      *
      */
     peer.setKnownState(msg.id, knownStateFrom(msg));
+
+    // (DFP) Not one of the shortcuts below for a partial-sharing peer: each of them answers
+    // without the CoValue mounted (a known state read off disk) or asks this node's own peers on
+    // its behalf, and `serves` can only judge a mounted CoValue.
+    if (peer.serves) {
+      this.handlePartialLoad(msg.id, peer);
+      return;
+    }
+
     const coValue = this.local.getCoValue(msg.id);
 
     // Fast path: CoValue is already in memory
@@ -1038,6 +1094,28 @@ export class SyncManager {
       // Peer needs content - do full load from storage
       this.loadFromStorageAndRespond(msg.id, peer, coValue);
     });
+  }
+
+  /**
+   * (DFP) A `load` from a partial-sharing peer (`Peer.serves`): mounted from storage only, judged,
+   * and answered with its content or with «I do not have it» — the same answer for a CoValue this
+   * node lacks and for one it will not share, so the refusal says nothing either.
+   */
+  private handlePartialLoad(id: RawCoID, peer: PeerState) {
+    const coValue = this.local.getCoValue(id);
+    const respond = () => {
+      if (refuses(peer, coValue)) {
+        this.handleLoadNotFound(id, peer);
+        return;
+      }
+      this.sendNewContent(id, peer, true);
+    };
+
+    if (coValue.isAvailable()) {
+      respond();
+      return;
+    }
+    coValue.loadFromStorage(respond);
   }
 
   /**
@@ -1737,6 +1815,12 @@ export class SyncManager {
         peer.role === "client" &&
         !peer.isCoValueSubscribedToPeer(coValue.id)
       ) {
+        continue;
+      }
+
+      // (DFP) A `load` it was refused still subscribes it, and an answer can change after the
+      // load: sharing ends, and the subscription the protocol cannot undo stays.
+      if (refuses(peer, coValue)) {
         continue;
       }
 
