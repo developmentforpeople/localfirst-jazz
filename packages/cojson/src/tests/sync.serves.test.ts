@@ -21,6 +21,7 @@ import type {
   Peer,
   SyncMessage,
 } from "../sync.js";
+import { getDbPath } from "./testStorage.js";
 import { setupTestNode, waitFor } from "./testUtils.js";
 
 const clone = <T>(msg: T): T => JSON.parse(JSON.stringify(msg));
@@ -269,6 +270,45 @@ describe("Peer.serves", () => {
       const askedA = link.bToA.sent.map((msg) => "id" in msg && msg.id);
       expect(askedA).not.toContain(mine.id);
     });
+
+    // Fails today: what B has on disk counts as available, so B never asks A, and A, which does
+    // not know what B holds, pushes nothing. Not a single message crosses the link. The fix that
+    // asks a shared peer about what it serves turns this green; drop the `.fails` with it.
+    test.fails(
+      "an edit made while it was away reaches what I already had on disk",
+      async () => {
+        const fileA = getDbPath();
+        const fileB = getDbPath();
+        const ctxA = setupTestNode();
+        await ctxA.addAsyncStorage({ ourName: "A", filename: fileA });
+        const ctxB = setupTestNode();
+        await ctxB.addAsyncStorage({ ourName: "B", filename: fileB });
+        const { group, shared } = sharedAndSecret(ctxA.node);
+        const first = partialLink(ctxA.node, ctxB.node);
+        first.sharedByA.add(group.id).add(shared.id);
+        const onB = await ctxB.node.load(shared.id, true);
+        expect(onB === "unavailable" ? onB : onB.get("hello")).toBe("world");
+        await ctxA.node.syncManager.waitForStorageSync(shared.id);
+        await ctxB.node.syncManager.waitForStorageSync(shared.id);
+
+        // Both reload: B has the map on disk, and A edits it before they meet again.
+        const A = await ctxA.restart();
+        await ctxA.addAsyncStorage({ ourName: "A", filename: fileA });
+        const B = await ctxB.restart();
+        await ctxB.addAsyncStorage({ ourName: "B", filename: fileB });
+        const onA = await A.load(shared.id);
+        if (onA === "unavailable") throw new Error("not on A's disk");
+        onA.set("hello", "again", "trusting");
+        const second = partialLink(A, B);
+        second.sharedByA.add(group.id).add(shared.id);
+
+        const reloaded = await B.load(shared.id, true);
+        if (reloaded === "unavailable") throw new Error("not on B's disk");
+        await waitFor(() => reloaded.get("hello") === "again");
+
+        expect(reloaded.get("hello")).toBe("again");
+      },
+    );
 
     test("what none of my own has comes from it, after they said no", async () => {
       const A = setupTestNode().node;
