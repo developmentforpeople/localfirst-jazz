@@ -772,6 +772,25 @@ export class CoValueCore {
   }
 
   /**
+   * (DFP) Whether this core announces content (`knownStateWithStreaming`) that nobody connected is
+   * going to send: the peer that promised it went away. Computed when asked, from the peers that
+   * are open now.
+   *
+   * A core with listeners keeps that promise, because leaving memory is the one way it goes
+   * (`SyncManager.forgetUnpaidPromises`), and a listener stops it. So when the peer goes, the
+   * listeners are woken with nothing new: one that sees this `true` can let the core go and load
+   * it again, and gets what is really here, without the promise.
+   */
+  hasUnpaidPromise(): boolean {
+    return this.node.syncManager.isUnpaidPromise(this.id);
+  }
+
+  /** (DFP) Wakes the listeners with nothing new. See `hasUnpaidPromise`. */
+  notifyListeners() {
+    this.notifyUpdate();
+  }
+
+  /**
    * Returns the known state of the CoValue
    *
    * For garbageCollected/onlyKnownState CoValues, returns the cached knownState.

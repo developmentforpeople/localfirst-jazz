@@ -9,6 +9,7 @@
  * 10 MB write held 18 MB in it (step 0 of the plan that brought this in).
  */
 import { afterEach, describe, expect, test } from "vitest";
+import type { CoValueCore } from "../coValueCore/coValueCore.js";
 import { TRANSACTION_CONFIG } from "../config.js";
 import type { RawCoID } from "../ids.js";
 import type { LocalNode } from "../localNode.js";
@@ -613,6 +614,61 @@ describe("a CoValue owed to a slow peer leaves memory once on disk (DFP)", () =>
       ).toBe(true);
       expect(B.getCoValue(ids[6]!).isStreaming()).toBe(false);
     }, 30_000);
+
+    /**
+     * What a reader of the block does while it holds it (`readBlock` in DFP's `jazz-file-blocks`):
+     * a listener keeps the core in memory, and with it the promise. When told, and nobody
+     * connected is paying it, it lets the block go — which forgets the promise — and loads it
+     * again from what is really here.
+     */
+    function holdLikeAReader(node: LocalNode, id: RawCoID) {
+      const held = { core: node.getCoValue(id), reloads: 0 };
+      let unsubscribe = () => {};
+      const listen = (core: CoValueCore) => {
+        if (core !== held.core || !core.hasUnpaidPromise()) return;
+        unsubscribe();
+        void (async () => {
+          await node.syncManager.waitForStorageSync(id);
+          if (!core.unmount()) return;
+          held.core = await node.loadCoValueCore(id);
+          held.reloads++;
+          unsubscribe = held.core.subscribe(listen);
+        })();
+      };
+      unsubscribe = held.core.subscribe(listen);
+      return held;
+    }
+
+    test.each([
+      ["a server", false],
+      ["a peer that shares it", true],
+    ])(
+      "the link drops with a reader on the block, and comes back as %s: the block ends whole",
+      async (_, shared) => {
+        const { ctxA, ctxB, ids } = await cutHalfwayThroughABlock();
+        const A = ctxA.node;
+        const B = ctxB.node;
+        const half = ids[6]!;
+        const reader = holdLikeAReader(B, half);
+        // A is still connected: the promise is being paid, slowly.
+        expect(reader.core.hasUnpaidPromise()).toBe(false);
+
+        B.syncManager.peers["A"]!.gracefulShutdown();
+        A.syncManager.peers["B"]!.gracefulShutdown();
+        // A comes back later than the notice: the reader has the block again, without the promise.
+        expect(await waitUntil(() => reader.reloads === 1)).toBe(true);
+        expect(reader.core.isStreaming()).toBe(false);
+
+        const second = pullLink({ shared });
+        A.syncManager.addPeer(second.bOnA, shared);
+        B.syncManager.addPeer(second.aOnB, shared);
+
+        expect(await waitUntil(() => hasAll(A, B, half), 20_000)).toBe(true);
+        expect(reader.core.isStreaming()).toBe(false);
+        expect(reader.core.listeners.size).toBe(1);
+      },
+      30_000,
+    );
   });
 
   test("what is owed and not on disk yet stays in memory", async () => {

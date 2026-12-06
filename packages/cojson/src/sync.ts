@@ -1026,7 +1026,8 @@ export class SyncManager {
    * whose reconciliation went out with the promise. Not a `load`: one already in flight for the id
    * swallows it (`OutgoingLoadQueue.enqueue`).
    *
-   * A core with listeners does not leave memory, and keeps its promise.
+   * A core with listeners does not leave memory, and keeps its promise: its listeners are woken
+   * instead, so the one holding it can let it go (`CoValueCore.hasUnpaidPromise`).
    */
   private async forgetUnpaidPromises(closed: PeerState) {
     for (const id of closed.promisedContent) {
@@ -1035,7 +1036,10 @@ export class SyncManager {
       await this.waitForStorageSync(id);
 
       if (!this.isUnpaidPromise(id)) continue;
-      if (!this.local.internalUnmountCoValue(id)) continue;
+      if (!this.local.internalUnmountCoValue(id)) {
+        this.local.getCoValue(id).notifyListeners();
+        continue;
+      }
 
       const current = this.peers[closed.id];
       if (current && current !== closed && !current.closed) {
@@ -1049,10 +1053,16 @@ export class SyncManager {
     }
   }
 
-  /** Still short of a promise, and not because this node is reading it off its own disk. */
-  private isUnpaidPromise(id: RawCoID) {
+  /**
+   * (DFP) Still short of a promise, not because this node is reading it off its own disk, and with
+   * no open peer that promised it. See `CoValueCore.hasUnpaidPromise`.
+   */
+  isUnpaidPromise(id: RawCoID) {
     const core = this.local.getCoValue(id);
-    return core.isStreaming() && !core.isWaitingForStorage();
+    if (!core.isStreaming() || core.isWaitingForStorage()) return false;
+    return !Object.values(this.peers).some(
+      (peer) => !peer.closed && peer.promisedContent.has(id),
+    );
   }
 
   removePeer(peerId: PeerID) {
