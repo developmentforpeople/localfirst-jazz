@@ -164,6 +164,13 @@ export interface Peer {
    * have it, so the ids this node misses of its own do not reach it while someone of its own
    * still might answer.
    *
+   * What this node HAS and `serves` approves, it asks about as it would a server, with its real
+   * known state: on join, for what is in memory (`skipReconciliation` notwithstanding), on
+   * mounting one, and when its owner says the answer may have grown (`reconcilePartialPeer`).
+   * Without it, an edit made while they were apart crosses in neither direction:
+   * this node does not ask because it has the CoValue, and the peer, which does not know what this
+   * node holds, does not push.
+   *
    * It is called only with an available CoValue, whose owner and the owner's parent groups
    * storage loads first as dependencies. Answer `false` for anything you cannot decide: refusing
    * costs a gap that the next known-state exchange repairs, serving cannot be taken back.
@@ -915,6 +922,12 @@ export class SyncManager {
       this.startPeerReconciliation(peerState);
     }
 
+    // (DFP) Not under `skipReconciliation`: that flag turns down the sweep of everything in memory,
+    // and this one is bounded by what `serves` approves.
+    if (peerState.serves && peerState.role !== "server") {
+      this.startPartialPeerReconciliation(peerState);
+    }
+
     peerState.incoming.onMessage((msg) => {
       if (msg === "Disconnected") {
         peerState.gracefulShutdown();
@@ -942,6 +955,58 @@ export class SyncManager {
         });
       }
     });
+  }
+
+  /**
+   * (DFP) The answer of a partial-sharing peer's `serves` may have grown, without the peer
+   * changing: whoever decides it shares more with that device now. Asks it about what `serves`
+   * approves and is not followed with it yet; what is, already syncs. Nothing for a peer that is
+   * not one, or a `server`, which has its own sweep.
+   *
+   * `serves` is read live, so a narrower answer needs no call: it applies from the next message.
+   * A wider one does, because nothing else would ask about what this node already holds.
+   */
+  reconcilePartialPeer(peerId: PeerID) {
+    const peer = this.peers[peerId];
+    if (!peer || peer.closed || !peer.serves || peer.role === "server") {
+      return;
+    }
+    this.startPartialPeerReconciliation(peer, true);
+  }
+
+  /**
+   * (DFP) The join sweep of a partial-sharing peer (`Peer.serves`): a `load`, with what this node
+   * really has, for each CoValue in memory that `serves` approves, dependencies first as
+   * `startPeerReconciliation` orders them. A peer that comes back is a new peer: without this,
+   * what either side edited while they were apart never crosses (see `Peer.serves`).
+   *
+   * `onlyNew` leaves out what this peer already follows or was already asked about, for the sweeps
+   * after the join (`reconcilePartialPeer`). The join itself asks about everything, as upstream's
+   * does for a server: a peer state rebuilt from a previous one keeps known states that may be old.
+   */
+  private startPartialPeerReconciliation(peer: PeerState, onlyNew = false) {
+    const ordered: CoValueCore[] = [];
+    const seen = new Set<RawCoID>();
+    const visit = (coValue: CoValueCore) => {
+      if (seen.has(coValue.id)) return;
+      seen.add(coValue.id);
+      if (refuses(peer, coValue)) return;
+      for (const id of coValue.getDependedOnCoValues()) {
+        visit(this.local.getCoValue(id));
+      }
+      const asked =
+        peer.isCoValueSubscribedToPeer(coValue.id) ||
+        peer.loadRequestSent.has(coValue.id);
+      if (onlyNew && asked) return;
+      ordered.push(coValue);
+    };
+
+    for (const coValue of this.local.allCoValues()) {
+      visit(coValue);
+    }
+    for (const coValue of ordered) {
+      peer.sendLoadRequest(coValue, "low-priority");
+    }
   }
 
   /**
@@ -1677,7 +1742,12 @@ export class SyncManager {
       // We directly forward the new content to peers that have an active subscription
       if (peer.isCoValueSubscribedToPeer(coValue.id)) {
         this.sendNewContent(coValue.id, peer);
-      } else if (peer.role === "server") {
+      } else if (
+        peer.role === "server" ||
+        // (DFP) A partial-sharing peer is asked about what it is shared, as a server is: what
+        // this node mounted off disk may be behind it (see `Peer.serves`).
+        (peer.serves && !refuses(peer, coValue))
+      ) {
         peer.sendLoadRequest(coValue, "low-priority");
       }
     }

@@ -271,44 +271,69 @@ describe("Peer.serves", () => {
       expect(askedA).not.toContain(mine.id);
     });
 
-    // Fails today: what B has on disk counts as available, so B never asks A, and A, which does
-    // not know what B holds, pushes nothing. Not a single message crosses the link. The fix that
-    // asks a shared peer about what it serves turns this green; drop the `.fails` with it.
-    test.fails(
-      "an edit made while it was away reaches what I already had on disk",
-      async () => {
-        const fileA = getDbPath();
-        const fileB = getDbPath();
-        const ctxA = setupTestNode();
-        await ctxA.addAsyncStorage({ ourName: "A", filename: fileA });
-        const ctxB = setupTestNode();
-        await ctxB.addAsyncStorage({ ourName: "B", filename: fileB });
-        const { group, shared } = sharedAndSecret(ctxA.node);
-        const first = partialLink(ctxA.node, ctxB.node);
-        first.sharedByA.add(group.id).add(shared.id);
-        const onB = await ctxB.node.load(shared.id, true);
-        expect(onB === "unavailable" ? onB : onB.get("hello")).toBe("world");
-        await ctxA.node.syncManager.waitForStorageSync(shared.id);
-        await ctxB.node.syncManager.waitForStorageSync(shared.id);
+    // What B has on disk counts as available, so it is not asked for, and A, which does not know
+    // what B holds, pushes nothing: what crosses is B's `load` on mounting it, which goes only
+    // because B shares the map with A too, as two accounts sharing a Group do both ways.
+    test("an edit made while it was away reaches what I already had on disk", async () => {
+      const fileA = getDbPath();
+      const fileB = getDbPath();
+      const ctxA = setupTestNode();
+      await ctxA.addAsyncStorage({ ourName: "A", filename: fileA });
+      const ctxB = setupTestNode();
+      await ctxB.addAsyncStorage({ ourName: "B", filename: fileB });
+      const { group, shared } = sharedAndSecret(ctxA.node);
+      const first = partialLink(ctxA.node, ctxB.node);
+      first.sharedByA.add(group.id).add(shared.id);
+      const onB = await ctxB.node.load(shared.id, true);
+      expect(onB === "unavailable" ? onB : onB.get("hello")).toBe("world");
+      await ctxA.node.syncManager.waitForStorageSync(shared.id);
+      await ctxB.node.syncManager.waitForStorageSync(shared.id);
 
-        // Both reload: B has the map on disk, and A edits it before they meet again.
-        const A = await ctxA.restart();
-        await ctxA.addAsyncStorage({ ourName: "A", filename: fileA });
-        const B = await ctxB.restart();
-        await ctxB.addAsyncStorage({ ourName: "B", filename: fileB });
-        const onA = await A.load(shared.id);
-        if (onA === "unavailable") throw new Error("not on A's disk");
-        onA.set("hello", "again", "trusting");
-        const second = partialLink(A, B);
-        second.sharedByA.add(group.id).add(shared.id);
+      // Both reload: B has the map on disk, and A edits it before they meet again.
+      const A = await ctxA.restart();
+      await ctxA.addAsyncStorage({ ourName: "A", filename: fileA });
+      const B = await ctxB.restart();
+      await ctxB.addAsyncStorage({ ourName: "B", filename: fileB });
+      const onA = await A.load(shared.id);
+      if (onA === "unavailable") throw new Error("not on A's disk");
+      onA.set("hello", "again", "trusting");
+      const second = partialLink(A, B);
+      second.sharedByA.add(group.id).add(shared.id);
+      second.sharedByB.add(group.id).add(shared.id);
 
-        const reloaded = await B.load(shared.id, true);
-        if (reloaded === "unavailable") throw new Error("not on B's disk");
-        await waitFor(() => reloaded.get("hello") === "again");
+      const reloaded = await B.load(shared.id, true);
+      if (reloaded === "unavailable") throw new Error("not on B's disk");
+      await waitFor(() => reloaded.get("hello") === "again");
 
-        expect(reloaded.get("hello")).toBe("again");
-      },
-    );
+      expect(reloaded.get("hello")).toBe("again");
+    });
+
+    // The mesh joins two devices in the first room they share, and the Groups that room carries
+    // may not be the ones a file hangs from: those come with rooms opened later, on a peer that
+    // stays. `serves` is read live, but a wider answer asks nobody about what was already held.
+    test("what it is shared later, while linked, is asked about once its owner says so", async () => {
+      const A = setupTestNode().node;
+      const B = setupTestNode().node;
+      const { group, shared } = sharedAndSecret(A);
+      const first = partialLink(A, B);
+      first.sharedByA.add(group.id).add(shared.id);
+      const onB = await B.load(shared.id, true);
+      if (onB === "unavailable") throw new Error("B never got it");
+      A.syncManager.removePeer("B");
+      B.syncManager.removePeer("A");
+
+      shared.set("hello", "again", "trusting");
+      const second = partialLink(A, B);
+      second.sharedByA.add(group.id).add(shared.id);
+      await tick();
+      expect(onB.get("hello")).toBe("world");
+
+      second.sharedByB.add(group.id).add(shared.id);
+      B.syncManager.reconcilePartialPeer("A");
+      await waitFor(() => onB.get("hello") === "again");
+
+      expect(onB.get("hello")).toBe("again");
+    });
 
     test("what none of my own has comes from it, after they said no", async () => {
       const A = setupTestNode().node;
