@@ -1,3 +1,4 @@
+import type { CoValueHeader } from "../coValueCore/verifiedState.js";
 import {
   createContentMessage,
   exceedsRecommendedSize,
@@ -555,6 +556,19 @@ export class StorageApiSync implements StorageAPI {
   ): void {
     const ids = this.dbClient.getUnsyncedCoValueIDs();
     callback(ids);
+  }
+
+  getStoredHeaders(
+    callback: (rows: { id: RawCoID; header: CoValueHeader }[]) => void,
+  ): void {
+    callback(this.dbClient.getStoredHeaders());
+  }
+
+  eraseLocally(id: RawCoID, done?: () => void): void {
+    this.inMemoryCoValues.delete(id);
+    this.knownStates.deleteKnownState(id);
+    this.dbClient.eraseCoValueEntirely(id);
+    done?.();
   }
 
   stopTrackingSyncState(id: RawCoID): void {
