@@ -121,6 +121,21 @@ export interface StorageAPI {
   stopTrackingSyncState(id: RawCoID): void;
 
   /**
+   * (DFP) The header of every CoValue on disk, read without loading any content. For a sweep over
+   * the whole disk, such as `eraseLocallyHangingFrom`: headers are small, so it is read at once.
+   */
+  getStoredHeaders(
+    callback: (rows: { id: RawCoID; header: CoValueHeader }[]) => void,
+  ): void;
+
+  /**
+   * (DFP) Erases `id` from this disk only, header included and without a tombstone: no transaction
+   * is written and nobody is told. Nothing is left that marks it as deleted, so if a peer sends it
+   * again, it is stored again. `done` fires once it is gone from disk.
+   */
+  eraseLocally(id: RawCoID, done?: () => void): void;
+
+  /**
    * Get a batch of CoValue IDs from storage.
    * Used for full storage reconciliation. Call repeatedly with increasing offset
    * until the returned batch has length < limit (or 0) to enumerate all IDs.
@@ -323,6 +338,15 @@ export interface DBClientInterfaceAsync {
   eraseCoValueButKeepTombstone(coValueID: RawCoID): Promise<unknown>;
 
   /**
+   * (DFP) Erases every row of `coValueID` (header, sessions, transactions, signatures and sync
+   * tracking) in a single storage transaction, leaving no tombstone. A no-op if it is not there.
+   */
+  eraseCoValueEntirely(coValueID: RawCoID): Promise<unknown>;
+
+  /** (DFP) `id` and header of every stored CoValue. */
+  getStoredHeaders(): Promise<{ id: RawCoID; header: CoValueHeader }[]>;
+
+  /**
    * Get the knownState for a CoValue without loading transactions.
    * Returns undefined if the CoValue doesn't exist.
    */
@@ -434,6 +458,15 @@ export interface DBClientInterfaceSync {
    * Must run inside a single storage transaction.
    */
   eraseCoValueButKeepTombstone(coValueID: RawCoID): unknown;
+
+  /**
+   * (DFP) Erases every row of `coValueID` (header, sessions, transactions, signatures and sync
+   * tracking) in a single storage transaction, leaving no tombstone. A no-op if it is not there.
+   */
+  eraseCoValueEntirely(coValueID: RawCoID): unknown;
+
+  /** (DFP) `id` and header of every stored CoValue. */
+  getStoredHeaders(): { id: RawCoID; header: CoValueHeader }[];
 
   /**
    * Get the knownState for a CoValue without loading transactions.

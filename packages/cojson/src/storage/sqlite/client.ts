@@ -212,6 +212,55 @@ export class SQLiteClient
     });
   }
 
+  eraseCoValueEntirely(coValueId: RawCoID) {
+    const coValueRow = this.db.get<{ rowID: number }>(
+      "SELECT rowID FROM coValues WHERE id = ?",
+      [coValueId],
+    );
+
+    this.transaction(() => {
+      if (coValueRow) {
+        this.db.run(
+          "DELETE FROM transactions WHERE ses IN (SELECT rowID FROM sessions WHERE coValue = ?)",
+          [coValueRow.rowID],
+        );
+        this.db.run(
+          "DELETE FROM signatureAfter WHERE ses IN (SELECT rowID FROM sessions WHERE coValue = ?)",
+          [coValueRow.rowID],
+        );
+        this.db.run("DELETE FROM sessions WHERE coValue = ?", [
+          coValueRow.rowID,
+        ]);
+        this.db.run("DELETE FROM coValues WHERE rowID = ?", [coValueRow.rowID]);
+      }
+      this.db.run("DELETE FROM unsynced_covalues WHERE co_value_id = ?", [
+        coValueId,
+      ]);
+      this.db.run("DELETE FROM deletedCoValues WHERE coValueID = ?", [
+        coValueId,
+      ]);
+    });
+  }
+
+  getStoredHeaders(): { id: RawCoID; header: CoValueHeader }[] {
+    const rows = this.db.query<{ id: RawCoID; header: string }>(
+      "SELECT id, header FROM coValues",
+      [],
+    );
+    const parsed: { id: RawCoID; header: CoValueHeader }[] = [];
+    for (const row of rows) {
+      try {
+        parsed.push({ id: row.id, header: JSON.parse(row.header) });
+      } catch (e) {
+        logger.warn(`Invalid JSON in header: ${row.header}`, {
+          id: row.id,
+          err: e,
+        });
+      }
+    }
+    return parsed;
+  }
+
   getAllCoValuesWaitingForDelete(): RawCoID[] {
     return this.db
       .query<DeletedCoValueQueueRow>(
