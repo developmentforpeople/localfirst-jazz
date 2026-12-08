@@ -164,9 +164,10 @@ export interface Peer {
    * have it, so the ids this node misses of its own do not reach it while someone of its own
    * still might answer.
    *
-   * What this node HAS and `serves` approves, it asks about as it would a server, with its real
-   * known state: on join, for what is in memory (`skipReconciliation` notwithstanding), on
-   * mounting one, and when its owner says the answer may have grown (`reconcilePartialPeer`).
+   * What this node HAS and `serves` approves as an offer, it asks about as it would a server,
+   * with its real known state: on join, for what is in memory (`skipReconciliation`
+   * notwithstanding), on mounting one, and when its owner says the answer may have grown
+   * (`reconcilePartialPeer`).
    * Without it, an edit made while they were apart crosses in neither direction:
    * this node does not ask because it has the CoValue, and the peer, which does not know what this
    * node holds, does not push.
@@ -176,11 +177,31 @@ export interface Peer {
    * costs a gap that the next known-state exchange repairs, serving cannot be taken back.
    * Read live, like `persistent`, so a change of answer needs no new descriptor.
    *
+   * `intent` says who names the CoValue (`ServesIntent`), so a rule can serve something when
+   * asked and still never volunteer it.
+   *
    * Meant for a `client` peer: a `server` gets the join sweep and every write pushed, which is
    * the opposite of sharing part.
    */
-  serves?: (coValue: CoValueCore) => boolean;
+  serves?: (coValue: CoValueCore, intent: ServesIntent) => boolean;
 }
+
+/**
+ * (DFP) Who names a CoValue to a partial-sharing peer (`Peer.serves`).
+ *
+ * - `"answer"`: the peer did. It asked for it (`load`, `known`), it follows it, or it needs it
+ *   as a dependency of something it asked for.
+ * - `"offer"`: this node would. The join sweep, the question on mounting one, and a write pushed
+ *   to a peer that does not follow it: each tells the peer an id it may not know, and that this
+ *   node holds it.
+ *
+ * What a transport pulls (`pullContent`) was judged with its intent when it became owed, and is
+ * judged again as an answer when taken: what is left to know then is whether sharing ended.
+ *
+ * The Group a CoValue hangs from is the case in point: the peer needs it to read what it was
+ * shared, and offering every Group in memory would list the private ones too.
+ */
+export type ServesIntent = "answer" | "offer";
 
 function isPersistentServerPeer(peer: Peer | PeerState): boolean {
   return peer.role === "server" && (peer.persistent ?? false);
@@ -191,10 +212,14 @@ function isPersistentServerPeer(peer: Peer | PeerState): boolean {
  * (`Peer.serves`) and either the CoValue is not mounted, so there is nothing to judge it by, or
  * `serves` turns it down.
  */
-function refuses(peer: PeerState, coValue: CoValueCore): boolean {
+function refuses(
+  peer: PeerState,
+  coValue: CoValueCore,
+  intent: ServesIntent,
+): boolean {
   const serves = peer.serves;
   if (!serves) return false;
-  return !coValue.isAvailable() || !serves(coValue);
+  return !coValue.isAvailable() || !serves(coValue, intent);
 }
 
 export type ServerPeerSelector = (
@@ -395,8 +420,9 @@ export class SyncManager {
       return;
     }
 
-    // (DFP) Each dependency is judged on its own, by the recursion below.
-    if (refuses(peer, coValue)) {
+    // (DFP) Each dependency is judged on its own, by the recursion below. Content goes only to a
+    // peer that named the CoValue, or named one that depends on it: an answer.
+    if (refuses(peer, coValue, "answer")) {
       return;
     }
 
@@ -976,9 +1002,9 @@ export class SyncManager {
 
   /**
    * (DFP) The join sweep of a partial-sharing peer (`Peer.serves`): a `load`, with what this node
-   * really has, for each CoValue in memory that `serves` approves, dependencies first as
-   * `startPeerReconciliation` orders them. A peer that comes back is a new peer: without this,
-   * what either side edited while they were apart never crosses (see `Peer.serves`).
+   * really has, for each CoValue in memory that `serves` approves as an offer, dependencies
+   * first as `startPeerReconciliation` orders them. A peer that comes back is a new peer: without
+   * this, what either side edited while they were apart never crosses (see `Peer.serves`).
    *
    * `onlyNew` leaves out what this peer already follows or was already asked about, for the sweeps
    * after the join (`reconcilePartialPeer`). The join itself asks about everything, as upstream's
@@ -990,7 +1016,7 @@ export class SyncManager {
     const visit = (coValue: CoValueCore) => {
       if (seen.has(coValue.id)) return;
       seen.add(coValue.id);
-      if (refuses(peer, coValue)) return;
+      if (refuses(peer, coValue, "offer")) return;
       for (const id of coValue.getDependedOnCoValues()) {
         visit(this.local.getCoValue(id));
       }
@@ -1179,7 +1205,7 @@ export class SyncManager {
   private handlePartialLoad(id: RawCoID, peer: PeerState) {
     const coValue = this.local.getCoValue(id);
     const respond = () => {
-      if (refuses(peer, coValue)) {
+      if (refuses(peer, coValue, "answer")) {
         this.handleLoadNotFound(id, peer);
         return;
       }
@@ -1756,7 +1782,7 @@ export class SyncManager {
         peer.role === "server" ||
         // (DFP) A partial-sharing peer is asked about what it is shared, as a server is: what
         // this node mounted off disk may be behind it (see `Peer.serves`).
-        (peer.serves && !refuses(peer, coValue))
+        (peer.serves && !refuses(peer, coValue, "offer"))
       ) {
         peer.sendLoadRequest(coValue, "low-priority");
       }
@@ -1899,8 +1925,12 @@ export class SyncManager {
       }
 
       // (DFP) A `load` it was refused still subscribes it, and an answer can change after the
-      // load: sharing ends, and the subscription the protocol cannot undo stays.
-      if (refuses(peer, coValue)) {
+      // load: sharing ends, and the subscription the protocol cannot undo stays. A write reaches
+      // a peer that follows the CoValue as an answer, and one that does not as an offer.
+      const intent = peer.isCoValueSubscribedToPeer(coValue.id)
+        ? "answer"
+        : "offer";
+      if (refuses(peer, coValue, intent)) {
         continue;
       }
 

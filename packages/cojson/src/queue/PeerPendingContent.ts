@@ -84,6 +84,10 @@ export class PeerPendingContent {
       // (DFP) A partial-sharing peer (`Peer.serves`) is judged per CoValue, which takes it
       // mounted: the answer may have changed since it was owed, and off disk there is nothing to
       // judge it by. Not mountable, or turned down: nothing is owed.
+      //
+      // As an answer: whatever was offered was judged as an offer when it became owed, and what
+      // is left to ask is whether sharing ended. A dependency owed with what the peer asked for
+      // is one it never named, and judged as an offer it would be dropped.
       if (this.peer.serves) {
         if (!core?.isAvailable()) {
           await new Promise((resolve) =>
@@ -93,7 +97,7 @@ export class PeerPendingContent {
           if (!this.node.peekCoValue(id)?.isAvailable()) this.remove(id);
           continue;
         }
-        if (!this.peer.serves(core)) {
+        if (!this.peer.serves(core, "answer")) {
           this.remove(id);
           continue;
         }

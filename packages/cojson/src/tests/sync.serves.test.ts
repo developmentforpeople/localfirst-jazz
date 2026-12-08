@@ -69,13 +69,15 @@ function direction(to: ConnectedPeerChannel, pull: boolean) {
 }
 
 /**
- * A and B linked as `client`s of each other, each serving the other only what is in its set —
- * live, so a test can end the sharing by taking an id out.
+ * A and B linked as `client`s of each other, each serving the other only what is in its sets —
+ * live, so a test can end the sharing by taking an id out. `shared…` is served both ways,
+ * `answered…` only when the other side names it (`ServesIntent`). With `join: false` the link
+ * waits for `join()`, so what the join sweep offers can be set first.
  */
 function partialLink(
   a: LocalNode,
   b: LocalNode,
-  opts: { pull?: boolean } = {},
+  opts: { pull?: boolean; join?: boolean } = {},
 ) {
   const toA = new ConnectedPeerChannel();
   const toB = new ConnectedPeerChannel();
@@ -83,6 +85,13 @@ function partialLink(
   const bToA = direction(toA, opts.pull ?? false);
   const sharedByA = new Set<RawCoID>();
   const sharedByB = new Set<RawCoID>();
+  const answeredByA = new Set<RawCoID>();
+  const answeredByB = new Set<RawCoID>();
+  const rule =
+    (shared: Set<RawCoID>, answered: Set<RawCoID>): Peer["serves"] =>
+    (coValue, intent) =>
+      shared.has(coValue.id) ||
+      (intent === "answer" && answered.has(coValue.id));
 
   const bOnA: Peer = {
     id: "B",
@@ -90,7 +99,7 @@ function partialLink(
     persistent: false,
     incoming: toA,
     outgoing: aToB.outgoing,
-    serves: (coValue) => sharedByA.has(coValue.id),
+    serves: rule(sharedByA, answeredByA),
   };
   const aOnB: Peer = {
     id: "A",
@@ -98,13 +107,29 @@ function partialLink(
     persistent: false,
     incoming: toB,
     outgoing: bToA.outgoing,
-    serves: (coValue) => sharedByB.has(coValue.id),
+    serves: rule(sharedByB, answeredByB),
   };
-  a.syncManager.addPeer(bOnA, true);
-  b.syncManager.addPeer(aOnB, true);
+  const join = () => {
+    a.syncManager.addPeer(bOnA, true);
+    b.syncManager.addPeer(aOnB, true);
+  };
+  if (opts.join ?? true) join();
 
-  return { aToB, bToA, sharedByA, sharedByB, toA };
+  return {
+    aToB,
+    bToA,
+    sharedByA,
+    sharedByB,
+    answeredByA,
+    answeredByB,
+    toA,
+    join,
+  };
 }
+
+/** Every id `dir` has named so far, in any message. */
+const named = (dir: { sent: SyncMessage[] }) =>
+  dir.sent.flatMap((msg) => (typeof msg === "object" ? [msg.id] : []));
 
 /** `node` with another node as one of its own: a `server` it loads from. */
 function ownServer(node: LocalNode, server: LocalNode, name: string) {
@@ -253,6 +278,69 @@ describe("Peer.serves", () => {
     await link.aToB.drain();
 
     expect(link.aToB.contentIds()).not.toContain(shared.id);
+  });
+
+  // A Group a shared CoValue hangs from has to reach whoever asks for it, or what hangs from it
+  // never finishes loading; offered, every private Group in memory would be listed too.
+  describe("what it serves only when asked", () => {
+    test("is not offered on join, and answers a load", async () => {
+      const A = setupTestNode().node;
+      const B = setupTestNode().node;
+      const { group, shared, secretGroup } = sharedAndSecret(A);
+      const link = partialLink(A, B, { join: false });
+      link.sharedByA.add(group.id).add(shared.id);
+      link.answeredByA.add(secretGroup.id);
+
+      link.join();
+      await waitFor(() => link.aToB.contentIds().includes(shared.id));
+      expect(named(link.aToB)).not.toContain(secretGroup.id);
+
+      expect(await B.load(secretGroup.id, true)).not.toBe("unavailable");
+    });
+
+    test("is not offered on mounting it off disk", async () => {
+      const first = setupTestNode();
+      first.addStorage({ ourName: "A" });
+      const { group, shared, secretGroup } = sharedAndSecret(first.node);
+      await tick();
+      const storage = first.node.storage!;
+      const A = first.spawnNewSession().node;
+      A.setStorage(storage);
+      const B = setupTestNode().node;
+      const link = partialLink(A, B);
+      link.sharedByA.add(group.id).add(shared.id);
+      link.answeredByA.add(secretGroup.id);
+
+      await A.load(secretGroup.id);
+      await A.load(shared.id);
+      await tick();
+
+      expect(named(link.aToB)).toContain(shared.id);
+      expect(named(link.aToB)).not.toContain(secretGroup.id);
+    });
+
+    test.each([
+      ["pushed", false],
+      ["pulled", true],
+    ])("reaches it written once it follows it (%s)", async (_, pull) => {
+      const A = setupTestNode().node;
+      const B = setupTestNode().node;
+      const { group, shared } = sharedAndSecret(A);
+      const link = partialLink(A, B, { pull });
+      link.answeredByA.add(group.id).add(shared.id);
+      const loading = B.load(shared.id, true);
+      await tick();
+      await link.aToB.drain();
+      const onB = await loading;
+      if (onB === "unavailable") throw new Error("not loaded");
+
+      shared.set("after", "load", "trusting");
+      await tick();
+      await link.aToB.drain();
+      await waitFor(() => onB.get("after") === "load");
+
+      expect(onB.get("after")).toBe("load");
+    });
   });
 
   describe("asked last", () => {
