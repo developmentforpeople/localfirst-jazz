@@ -180,8 +180,12 @@ export interface Peer {
    * `intent` says who names the CoValue (`ServesIntent`), so a rule can serve something when
    * asked and still never volunteer it.
    *
-   * Meant for a `client` peer: a `server` gets the join sweep and every write pushed, which is
-   * the opposite of sharing part.
+   * On a `client`, the peer gets what it asks for, and a write only to what it follows. On a
+   * `server` it is a partial archive: somebody else's store, kept with what this node shares
+   * with it. It is pushed every write `serves` approves as an offer, as a server is, but it is not
+   * one of this node's servers (`getServerPeers`): no full join sweep, asked last like any
+   * partial-sharing peer, and none of what a server is owed. Never mark it `persistent`: a
+   * persistent server is reconciled against everything in storage, ids included.
    */
   serves?: (coValue: CoValueCore, intent: ServesIntent) => boolean;
 }
@@ -205,6 +209,11 @@ export type ServesIntent = "answer" | "offer";
 
 function isPersistentServerPeer(peer: Peer | PeerState): boolean {
   return peer.role === "server" && (peer.persistent ?? false);
+}
+
+/** (DFP) A `server` with `serves`: somebody else's store, kept with part of this node's data. */
+function isPartialArchive(peer: PeerState): boolean {
+  return peer.role === "server" && peer.serves !== undefined;
 }
 
 /**
@@ -296,7 +305,9 @@ export class SyncManager {
   }
 
   getPeers(id: RawCoID): PeerState[] {
-    return this.getServerPeers(id).concat(this.getClientPeers());
+    // (DFP) Partial archives are pushed to as servers are, and are not servers.
+    const archives = Object.values(this.peers).filter(isPartialArchive);
+    return this.getServerPeers(id).concat(this.getClientPeers(), archives);
   }
 
   getClientPeers(): PeerState[] {
@@ -305,7 +316,10 @@ export class SyncManager {
 
   getServerPeers(id: RawCoID, excludePeerId?: PeerID): PeerState[] {
     const serverPeers = Object.values(this.peers).filter(
-      (peer) => peer.role === "server" && peer.id !== excludePeerId,
+      (peer) =>
+        peer.role === "server" &&
+        !isPartialArchive(peer) &&
+        peer.id !== excludePeerId,
     );
     return this.serverPeerSelector
       ? this.serverPeerSelector(id, serverPeers)
@@ -313,16 +327,12 @@ export class SyncManager {
   }
 
   /**
-   * (DFP) The partial-sharing peers (`Peer.serves`) that are not servers, which
-   * `LocalNode.loadCoValueCore` asks only after storage and the servers. A server is asked
-   * with the servers already.
+   * (DFP) The partial-sharing peers (`Peer.serves`), partial archives included, which
+   * `LocalNode.loadCoValueCore` asks only after storage and the servers.
    */
   getPartialPeers(excludePeerId?: PeerID): PeerState[] {
     return Object.values(this.peers).filter(
-      (peer) =>
-        peer.serves !== undefined &&
-        peer.role !== "server" &&
-        peer.id !== excludePeerId,
+      (peer) => peer.serves !== undefined && peer.id !== excludePeerId,
     );
   }
 
@@ -944,13 +954,18 @@ export class SyncManager {
         this.syncState.triggerUpdate(peer, id, knownState.value());
       });
 
-    if (!skipReconciliation && peerState.role === "server") {
+    if (
+      !skipReconciliation &&
+      peerState.role === "server" &&
+      !isPartialArchive(peerState)
+    ) {
       this.startPeerReconciliation(peerState);
     }
 
     // (DFP) Not under `skipReconciliation`: that flag turns down the sweep of everything in memory,
-    // and this one is bounded by what `serves` approves.
-    if (peerState.serves && peerState.role !== "server") {
+    // and this one is bounded by what `serves` approves. A partial archive gets this one instead
+    // of a server's.
+    if (peerState.serves) {
       this.startPartialPeerReconciliation(peerState);
     }
 
@@ -987,14 +1002,14 @@ export class SyncManager {
    * (DFP) The answer of a partial-sharing peer's `serves` may have grown, without the peer
    * changing: whoever decides it shares more with that device now. Asks it about what `serves`
    * approves and is not followed with it yet; what is, already syncs. Nothing for a peer that is
-   * not one, or a `server`, which has its own sweep.
+   * not one.
    *
    * `serves` is read live, so a narrower answer needs no call: it applies from the next message.
    * A wider one does, because nothing else would ask about what this node already holds.
    */
   reconcilePartialPeer(peerId: PeerID) {
     const peer = this.peers[peerId];
-    if (!peer || peer.closed || !peer.serves || peer.role === "server") {
+    if (!peer || peer.closed || !peer.serves) {
       return;
     }
     this.startPartialPeerReconciliation(peer, true);
@@ -1476,7 +1491,8 @@ export class SyncManager {
           const peers = this.getServerPeers(dependency);
 
           // If the peer that sent the new content is a client, we can assume that they are in possession of the dependency
-          if (peer?.role === "client") {
+          // (DFP) A partial archive too, and it is not among the servers above.
+          if (peer?.role === "client" || (peer && isPartialArchive(peer))) {
             peers.push(peer);
           }
 
@@ -1779,10 +1795,10 @@ export class SyncManager {
       if (peer.isCoValueSubscribedToPeer(coValue.id)) {
         this.sendNewContent(coValue.id, peer);
       } else if (
-        peer.role === "server" ||
-        // (DFP) A partial-sharing peer is asked about what it is shared, as a server is: what
-        // this node mounted off disk may be behind it (see `Peer.serves`).
-        (peer.serves && !refuses(peer, coValue, "offer"))
+        // (DFP) A partial-sharing peer, partial archives included, is asked about what it is
+        // shared, as a server is: what this node mounted off disk may be behind it (see
+        // `Peer.serves`).
+        peer.serves ? !refuses(peer, coValue, "offer") : peer.role === "server"
       ) {
         peer.sendLoadRequest(coValue, "low-priority");
       }

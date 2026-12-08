@@ -9,6 +9,9 @@
  * even after sharing ends — the subscription a `load` leaves is one the protocol cannot undo.
  * `serves` closes the three, and on the other side the same peer is asked for a CoValue only
  * after storage and every server said they do not have it.
+ *
+ * On a `server`, `serves` makes a partial archive: the robot of another account, which keeps
+ * what is shared with it and is pushed it, and is none of this node's servers otherwise.
  */
 import { describe, expect, test } from "vitest";
 
@@ -437,5 +440,163 @@ describe("Peer.serves", () => {
       expect(got === "unavailable" ? got : got.get("hello")).toBe("world");
       expect(own.asked).toContain(shared.id);
     });
+  });
+});
+
+/**
+ * `r` is a partial archive of `a`: on `a`, a `server` with `serves`; on `r`, `a` is a plain
+ * `client`, the device of somebody else whose data it keeps.
+ */
+function archiveLink(a: LocalNode, r: LocalNode, serves: Peer["serves"]) {
+  const toA = new ConnectedPeerChannel();
+  const toR = new ConnectedPeerChannel();
+  const aToR = direction(toR, false);
+  const rToA = direction(toA, false);
+  a.syncManager.addPeer({
+    id: "R",
+    role: "server",
+    persistent: false,
+    incoming: toA,
+    outgoing: aToR.outgoing,
+    serves,
+  });
+  r.syncManager.addPeer({
+    id: "A",
+    role: "client",
+    persistent: false,
+    incoming: toR,
+    outgoing: rToA.outgoing,
+  });
+  return { aToR, toA };
+}
+
+/** What hangs from `groupId`, and any Group or account when asked: the skeleton it hangs from. */
+const under =
+  (groupId: RawCoID): Peer["serves"] =>
+  (coValue, intent) => {
+    const ruleset = coValue.verified?.header.ruleset;
+    if (coValue.id === groupId) return true;
+    if (ruleset?.type === "ownedByGroup") return ruleset.group === groupId;
+    return intent === "answer" && ruleset?.type === "group";
+  };
+
+describe("Peer.serves on a server: a partial archive", () => {
+  test("what it keeps is pushed, written before it joined or after, and nothing else", async () => {
+    const A = setupTestNode().node;
+    const R = setupTestNode().node;
+    const group = A.createGroup();
+    const before = group.createMap();
+    before.set("name", "before", "trusting");
+    const secretGroup = A.createGroup();
+    const secret = secretGroup.createMap();
+    await tick(); // written and synced before it joins: only the join sweep can bring it
+    const link = archiveLink(A, R, under(group.id));
+
+    const after = group.createMap();
+    after.set("name", "after", "trusting");
+    secret.set("edited", "after it joined", "trusting");
+    const newSecretGroup = A.createGroup();
+    const newSecret = newSecretGroup.createMap();
+    newSecret.set("not", "kept", "trusting");
+    await waitFor(() => R.getCoValue(after.id).isAvailable());
+    await waitFor(() => R.getCoValue(before.id).isAvailable());
+    await tick();
+
+    for (const id of [
+      secretGroup.id,
+      secret.id,
+      newSecretGroup.id,
+      newSecret.id,
+    ]) {
+      expect(named(link.aToR)).not.toContain(id);
+    }
+  });
+
+  test("what it is given later, while linked, reaches it once its owner says so", async () => {
+    const A = setupTestNode().node;
+    const R = setupTestNode().node;
+    const group = A.createGroup();
+    const kept = group.createMap();
+    kept.set("hello", "world", "trusting");
+    let given = false;
+    const serves = under(group.id);
+    archiveLink(A, R, (coValue, intent) => given && serves!(coValue, intent));
+    await tick();
+    expect(R.getCoValue(kept.id).isAvailable()).toBe(false);
+
+    given = true;
+    A.syncManager.reconcilePartialPeer("R");
+
+    await waitFor(() => R.getCoValue(kept.id).isAvailable());
+  });
+
+  test("it is not one of my servers: what one of them has is never asked of it", async () => {
+    const A = setupTestNode().node;
+    const R = setupTestNode().node;
+    const S = setupTestNode().node;
+    const mine = S.createGroup().createMap();
+    mine.set("mine", "only", "trusting");
+    ownServer(A, S, "A");
+    const link = archiveLink(A, R, () => false);
+
+    expect(await A.load(mine.id, true)).not.toBe("unavailable");
+
+    expect(named(link.aToR)).not.toContain(mine.id);
+  });
+
+  test("what none of my own has is asked of it, after they said no", async () => {
+    const C = setupTestNode().node;
+    const R = setupTestNode().node;
+    const A = setupTestNode().node;
+    const S = setupTestNode().node;
+    const kept = C.createGroup().createMap();
+    kept.set("hello", "world", "trusting");
+    ownServer(R, C, "R");
+    expect(await R.load(kept.id)).not.toBe("unavailable");
+    const own = ownServer(A, S, "A");
+    archiveLink(A, R, () => false);
+
+    const got = await A.load(kept.id, true);
+
+    expect(got === "unavailable" ? got : got.get("hello")).toBe("world");
+    expect(own.asked).toContain(kept.id);
+  });
+
+  test("what it does not keep is not asked of it on mounting it off disk", async () => {
+    const first = setupTestNode();
+    first.addStorage({ ourName: "A" });
+    const { group, shared, secret } = sharedAndSecret(first.node);
+    await tick();
+    const storage = first.node.storage!;
+    const A = first.spawnNewSession().node;
+    A.setStorage(storage);
+    const R = setupTestNode().node;
+    const link = archiveLink(A, R, under(group.id));
+
+    await A.load(secret.id);
+    await A.load(shared.id);
+    await tick();
+
+    expect(named(link.aToR)).toContain(shared.id);
+    expect(named(link.aToR)).not.toContain(secret.id);
+  });
+
+  test("what it sends without what it needs is completed from it", async () => {
+    const C = setupTestNode().node;
+    const R = setupTestNode().node;
+    const A = setupTestNode().node;
+    const group = C.createGroup();
+    const kept = group.createMap();
+    kept.set("hello", "world", "trusting");
+    ownServer(R, C, "R");
+    expect(await R.load(kept.id)).not.toBe("unavailable");
+    const link = archiveLink(A, R, () => false);
+
+    // Only the map: its Group and its author's account are on R, not on A.
+    const [piece] = kept.core.newContentSince(undefined) ?? [];
+    link.toA.push(clone(piece!));
+
+    await waitFor(() => A.getCoValue(kept.id).isAvailable());
+    expect(named(link.aToR)).toContain(group.id);
   });
 });
