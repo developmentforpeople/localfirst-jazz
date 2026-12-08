@@ -233,6 +233,23 @@ describe("Peer.serves", () => {
     expect(onB.get("after")).toBeUndefined();
   });
 
+  test("waiting for sync does not wait for it once sharing ends", async () => {
+    const A = setupTestNode().node;
+    const B = setupTestNode().node;
+    const { group, shared } = sharedAndSecret(A);
+    const link = partialLink(A, B);
+    link.sharedByA.add(group.id).add(shared.id);
+    expect(await B.load(shared.id, true)).not.toBe("unavailable");
+
+    // Still subscribed: the protocol cannot undo it. The write never goes, so nothing to wait for.
+    link.sharedByA.delete(shared.id);
+    shared.set("after", "sharing", "trusting");
+
+    await expect(
+      A.syncManager.waitForSync(shared.id, 300),
+    ).resolves.toBeDefined();
+  });
+
   test("naming an id in a `known` gets nothing, even what sits on disk unmounted", async () => {
     const first = setupTestNode();
     first.addStorage({ ourName: "A" });
@@ -528,6 +545,23 @@ describe("Peer.serves on a server: a partial archive", () => {
     A.syncManager.reconcilePartialPeer("R");
 
     await waitFor(() => R.getCoValue(kept.id).isAvailable());
+  });
+
+  test("waiting for sync waits for what it keeps, and not for what it is never pushed", async () => {
+    const A = setupTestNode().node;
+    const R = setupTestNode().node;
+    const group = A.createGroup();
+    archiveLink(A, R, under(group.id));
+    const kept = group.createMap();
+    const secret = A.createGroup().createMap();
+    kept.set("name", "kept", "trusting");
+    secret.set("not", "kept", "trusting");
+
+    await A.syncManager.waitForSync(kept.id, 300);
+    expect(R.getCoValue(kept.id).isAvailable()).toBe(true);
+    await expect(
+      A.syncManager.waitForSync(secret.id, 300),
+    ).resolves.toBeDefined();
   });
 
   test("it is not one of my servers: what one of them has is never asked of it", async () => {

@@ -2098,7 +2098,21 @@ export class SyncManager {
       return;
     }
 
-    if (peerState.isCoValueSubscribedToPeer(id)) {
+    // (DFP) What `serves` turns down is never sent to a partial-sharing peer (`syncContent`, with
+    // the same intent), so it will never upload it: waiting would only run out the timeout. A
+    // partial archive, being a `server`, would otherwise be waited for on everything private.
+    const subscribed = peerState.isCoValueSubscribedToPeer(id);
+    if (
+      refuses(
+        peerState,
+        this.local.getCoValue(id),
+        subscribed ? "answer" : "offer",
+      )
+    ) {
+      return;
+    }
+
+    if (subscribed) {
       const isAlreadySynced = this.syncState.isSynced(peerState, id);
 
       if (isAlreadySynced) {
