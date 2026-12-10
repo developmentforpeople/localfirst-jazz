@@ -102,6 +102,47 @@ export class IDBTransaction implements DBTransactionInterfaceAsync {
     await Promise.all(ops);
   }
 
+  /**
+   * (DFP) Every row of `coValueID`, header and sync tracking included, with no tombstone left:
+   * `DBClientInterfaceAsync.eraseCoValueEntirely`.
+   */
+  async eraseCoValueEntirely(
+    coValueID: RawCoID,
+    coValue: StoredCoValueRow | undefined,
+  ): Promise<void> {
+    const ops: Promise<unknown>[] = [];
+
+    if (coValue) {
+      const sessions = (await this.run((tx) =>
+        tx
+          .getObjectStore("sessions")
+          .index("sessionsByCoValue")
+          .getAll(coValue.rowID),
+      )) as { rowID: number }[];
+
+      for (const { rowID } of sessions) {
+        ops.push(
+          this.#deleteAllBySesPrefix("transactions", rowID),
+          this.#deleteAllBySesPrefix("signatureAfter", rowID),
+          this.run((tx) => tx.getObjectStore("sessions").delete(rowID)),
+        );
+      }
+      ops.push(
+        this.run((tx) => tx.getObjectStore("coValues").delete(coValue.rowID)),
+      );
+    }
+
+    const unsynced = await this.getAllUnsyncedCoValueRecords(coValueID);
+    for (const record of unsynced) {
+      ops.push(this.deleteUnsyncedCoValueRecord(record.rowID));
+    }
+    ops.push(
+      this.run((tx) => tx.getObjectStore("deletedCoValues").delete(coValueID)),
+    );
+
+    await Promise.all(ops);
+  }
+
   async #deleteAllBySesPrefix(
     storeName: "transactions" | "signatureAfter",
     sesRowID: number,
@@ -380,6 +421,22 @@ export class IDBClient implements DBClientInterfaceAsync {
     }
 
     await this.transaction((tx) => tx.deleteCoValueContent(coValue));
+  }
+
+  async eraseCoValueEntirely(coValueID: RawCoID): Promise<void> {
+    const coValue = await this.getCoValue(coValueID);
+    await this.transaction((tx) => tx.eraseCoValueEntirely(coValueID, coValue));
+  }
+
+  async getStoredHeaders(): Promise<
+    { id: RawCoID; header: CojsonInternalTypes.CoValueHeader }[]
+  > {
+    const rows = await queryIndexedDbStore<StoredCoValueRow[]>(
+      this.db,
+      "coValues",
+      (store) => store.getAll(),
+    );
+    return rows.map((row) => ({ id: row.id, header: row.header }));
   }
 
   async getCoValueIDs(

@@ -1,3 +1,4 @@
+import { eraseLocallyHangingFrom } from "./eraseLocally.js";
 import { GarbageCollector } from "./GarbageCollector.js";
 import { ClockOffset } from "./ClockOffset.js";
 import type { CoID } from "./coValue.js";
@@ -208,6 +209,26 @@ export class LocalNode {
   internalDeleteCoValue(id: RawCoID) {
     this.coValues.delete(id);
     this.storage?.onCoValueUnmounted(id);
+  }
+
+  /**
+   * (DFP) Erases `id` from this node's memory and disk, and from nobody else's: no transaction is
+   * written and no peer is told. See `eraseLocally.ts`.
+   */
+  eraseLocally(id: RawCoID): Promise<void> {
+    this.coValues.delete(id);
+    this.syncManager.unsyncedTracker.removeAll(id);
+    const storage = this.storage;
+    if (!storage) return Promise.resolve();
+    return new Promise((resolve) => storage.eraseLocally(id, resolve));
+  }
+
+  /**
+   * (DFP) Erases from this node every CoValue it reads only through `groupIds`, and returns them.
+   * See `eraseLocallyHangingFrom` in `eraseLocally.ts`.
+   */
+  eraseLocallyHangingFrom(groupIds: RawCoID[]): Promise<RawCoID[]> {
+    return eraseLocallyHangingFrom(this, groupIds);
   }
 
   /**
@@ -586,6 +607,9 @@ export class LocalNode {
         return coValue;
       }
 
+      const partialPeers =
+        this.syncManager.getPartialPeers(skipLoadingFromPeer);
+
       if (
         coValue.loadingState === "unknown" ||
         coValue.loadingState === "unavailable" ||
@@ -597,13 +621,23 @@ export class LocalNode {
         if (!this.storage && peers.length === 0) {
           // Flags the coValue as unavailable
           coValue.markNotFoundInPeer("storage");
-          return coValue;
+          // (DFP) Nothing of my own to ask: straight to the partial-sharing peers, if any.
+          if (partialPeers.length === 0) return coValue;
+        } else {
+          coValue.load(peers);
         }
-
-        coValue.load(peers);
       }
 
-      const result = await coValue.waitForAvailableOrUnavailable();
+      let result = await coValue.waitForAvailableOrUnavailable();
+
+      // (DFP) Mine first: a partial-sharing peer (`Peer.serves`) hears of an id only once storage
+      // and every server said they do not have it, and in the same round: no wait in between,
+      // the answers are what moves it on.
+      if (!result.isAvailable() && partialPeers.length > 0) {
+        coValue.loadFromPeers(partialPeers);
+        result = await coValue.waitForAvailableOrUnavailable();
+      }
+
       if (
         result.isAvailable() ||
         skipRetry ||

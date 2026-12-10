@@ -329,6 +329,58 @@ export class SQLiteClientAsync implements DBClientInterfaceAsync {
     });
   }
 
+  async eraseCoValueEntirely(coValueId: RawCoID) {
+    await this.enqueueTx(() =>
+      this.db.transaction(async (tx) => {
+        const coValueRow = await tx.get<{ rowID: number }>(
+          "SELECT rowID FROM coValues WHERE id = ?",
+          [coValueId],
+        );
+        if (coValueRow) {
+          await tx.run(
+            "DELETE FROM transactions WHERE ses IN (SELECT rowID FROM sessions WHERE coValue = ?)",
+            [coValueRow.rowID],
+          );
+          await tx.run(
+            "DELETE FROM signatureAfter WHERE ses IN (SELECT rowID FROM sessions WHERE coValue = ?)",
+            [coValueRow.rowID],
+          );
+          await tx.run("DELETE FROM sessions WHERE coValue = ?", [
+            coValueRow.rowID,
+          ]);
+          await tx.run("DELETE FROM coValues WHERE rowID = ?", [
+            coValueRow.rowID,
+          ]);
+        }
+        await tx.run("DELETE FROM unsynced_covalues WHERE co_value_id = ?", [
+          coValueId,
+        ]);
+        await tx.run("DELETE FROM deletedCoValues WHERE coValueID = ?", [
+          coValueId,
+        ]);
+      }),
+    );
+  }
+
+  async getStoredHeaders(): Promise<{ id: RawCoID; header: CoValueHeader }[]> {
+    const rows = await this.db.query<{ id: RawCoID; header: string }>(
+      "SELECT id, header FROM coValues",
+      [],
+    );
+    const parsed: { id: RawCoID; header: CoValueHeader }[] = [];
+    for (const row of rows) {
+      try {
+        parsed.push({ id: row.id, header: JSON.parse(row.header) });
+      } catch (e) {
+        logger.warn(`Invalid JSON in header: ${row.header}`, {
+          id: row.id,
+          err: e,
+        });
+      }
+    }
+    return parsed;
+  }
+
   async getAllCoValuesWaitingForDelete(): Promise<RawCoID[]> {
     const rows = await this.db.query<DeletedCoValueQueueRow>(
       `SELECT coValueID as id

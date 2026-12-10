@@ -9,6 +9,7 @@
  * 10 MB write held 18 MB in it (step 0 of the plan that brought this in).
  */
 import { afterEach, describe, expect, test } from "vitest";
+import type { CoValueCore } from "../coValueCore/coValueCore.js";
 import { TRANSACTION_CONFIG } from "../config.js";
 import type { RawCoID } from "../ids.js";
 import type { LocalNode } from "../localNode.js";
@@ -21,7 +22,7 @@ import type {
   PendingContentSource,
   SyncMessage,
 } from "../sync.js";
-import { getDbPath } from "./testStorage.js";
+import { createSyncStorage, getDbPath } from "./testStorage.js";
 import { setupTestNode } from "./testUtils.js";
 
 const BLOCK_SIZE = 256 * 1024;
@@ -49,6 +50,11 @@ function pullLink(opts: {
   delay?: number;
   /** Called after each content message goes out. */
   onContent?: () => void;
+  /**
+   * Each end a `client` of the other that shares with it (`Peer.serves`), as two accounts are on
+   * the mesh, instead of a `server`: nobody pushes, nobody sweeps on join.
+   */
+  shared?: boolean;
 }) {
   const toB = new ConnectedPeerChannel();
   const toA = new ConnectedPeerChannel();
@@ -113,10 +119,15 @@ function pullLink(opts: {
     sending = false;
   }
 
+  const asShared = opts.shared
+    ? { role: "client" as const, persistent: false, serves: () => true }
+    : undefined;
+
   const bOnA: Peer = {
     id: "B",
     role: "server",
     persistent: opts.persistent ?? true,
+    ...asShared,
     incoming: toA,
     outgoing: {
       push(msg) {
@@ -154,6 +165,7 @@ function pullLink(opts: {
     id: "A",
     role: "server",
     persistent: true,
+    ...asShared,
     incoming: toB,
     outgoing: {
       push(msg) {
@@ -507,7 +519,8 @@ describe("a CoValue owed to a slow peer leaves memory once on disk (DFP)", () =>
       const ctxA = setupTestNode();
       await ctxA.addAsyncStorage({ ourName: "A", filename });
       const ctxB = setupTestNode();
-      ctxB.addStorage({ ourName: "B" });
+      const fileB = getDbPath();
+      ctxB.addStorage({ storage: diskOf("B", fileB) });
       const B = ctxB.node;
       const first = pullLink({ paused: true });
       ctxA.node.syncManager.addPeer(first.bOnA);
@@ -535,8 +548,11 @@ describe("a CoValue owed to a slow peer leaves memory once on disk (DFP)", () =>
         true,
       );
 
-      return { ctxA, ctxB, filename, ids };
+      return { ctxA, ctxB, filename, fileB, ids };
     }
+
+    const diskOf = (nodeName: string, filename: string) =>
+      createSyncStorage({ nodeName, storageName: "storage", filename });
 
     test("the sender restarts and comes back: the receiver ends with every block whole", async () => {
       const { ctxA, ctxB, filename, ids } = await cutHalfwayThroughABlock();
@@ -552,6 +568,33 @@ describe("a CoValue owed to a slow peer leaves memory once on disk (DFP)", () =>
         await waitUntil(() => ids.every((id) => hasAll(A, B, id)), 20_000),
       ).toBe(true);
       expect(B.getCoValue(ids[6]!).isStreaming()).toBe(false);
+    }, 30_000);
+
+    // What the two accounts of the mesh do: B has the 20 % on disk, which counts as having it, so
+    // it used to ask nobody — a peer that shares it is asked only for what B lacks — and A, which
+    // does not know what B holds, pushed nothing.
+    test("both restart and meet again as peers that share it: the block ends whole", async () => {
+      const { ctxA, ctxB, filename, fileB, ids } =
+        await cutHalfwayThroughABlock();
+      const half = ids[6]!;
+
+      const A = await ctxA.restart();
+      await ctxA.addAsyncStorage({ ourName: "A", filename });
+      const B = await ctxB.restart();
+      ctxB.addStorage({ storage: diskOf("B", fileB) });
+      expect(
+        (await A.loadCoValueCore(half, undefined, true)).isAvailable(),
+      ).toBe(true);
+      const second = pullLink({ shared: true });
+      A.syncManager.addPeer(second.bOnA, true);
+      B.syncManager.addPeer(second.aOnB, true);
+
+      // B opens the block, as the reader of a file does.
+      expect(
+        (await B.loadCoValueCore(half, undefined, true)).isAvailable(),
+      ).toBe(true);
+
+      expect(await waitUntil(() => hasAll(A, B, half), 20_000)).toBe(true);
     }, 30_000);
 
     test("the link drops and comes back, nobody restarts: the same", async () => {
@@ -571,6 +614,61 @@ describe("a CoValue owed to a slow peer leaves memory once on disk (DFP)", () =>
       ).toBe(true);
       expect(B.getCoValue(ids[6]!).isStreaming()).toBe(false);
     }, 30_000);
+
+    /**
+     * What a reader of the block does while it holds it (`readBlock` in DFP's `jazz-file-blocks`):
+     * a listener keeps the core in memory, and with it the promise. When told, and nobody
+     * connected is paying it, it lets the block go — which forgets the promise — and loads it
+     * again from what is really here.
+     */
+    function holdLikeAReader(node: LocalNode, id: RawCoID) {
+      const held = { core: node.getCoValue(id), reloads: 0 };
+      let unsubscribe = () => {};
+      const listen = (core: CoValueCore) => {
+        if (core !== held.core || !core.hasUnpaidPromise()) return;
+        unsubscribe();
+        void (async () => {
+          await node.syncManager.waitForStorageSync(id);
+          if (!core.unmount()) return;
+          held.core = await node.loadCoValueCore(id);
+          held.reloads++;
+          unsubscribe = held.core.subscribe(listen);
+        })();
+      };
+      unsubscribe = held.core.subscribe(listen);
+      return held;
+    }
+
+    test.each([
+      ["a server", false],
+      ["a peer that shares it", true],
+    ])(
+      "the link drops with a reader on the block, and comes back as %s: the block ends whole",
+      async (_, shared) => {
+        const { ctxA, ctxB, ids } = await cutHalfwayThroughABlock();
+        const A = ctxA.node;
+        const B = ctxB.node;
+        const half = ids[6]!;
+        const reader = holdLikeAReader(B, half);
+        // A is still connected: the promise is being paid, slowly.
+        expect(reader.core.hasUnpaidPromise()).toBe(false);
+
+        B.syncManager.peers["A"]!.gracefulShutdown();
+        A.syncManager.peers["B"]!.gracefulShutdown();
+        // A comes back later than the notice: the reader has the block again, without the promise.
+        expect(await waitUntil(() => reader.reloads === 1)).toBe(true);
+        expect(reader.core.isStreaming()).toBe(false);
+
+        const second = pullLink({ shared });
+        A.syncManager.addPeer(second.bOnA, shared);
+        B.syncManager.addPeer(second.aOnB, shared);
+
+        expect(await waitUntil(() => hasAll(A, B, half), 20_000)).toBe(true);
+        expect(reader.core.isStreaming()).toBe(false);
+        expect(reader.core.listeners.size).toBe(1);
+      },
+      30_000,
+    );
   });
 
   test("what is owed and not on disk yet stays in memory", async () => {

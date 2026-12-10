@@ -57,6 +57,8 @@ function createMockStorage(
   return {
     readNextPieceSince: vi.fn(async () => undefined),
     onKnownStateUpdate: vi.fn(() => () => {}),
+    getStoredHeaders: vi.fn(),
+    eraseLocally: vi.fn(),
     getCoValueIDs: opts.getCoValueIDs || vi.fn(),
     getCoValueCount: opts.getCoValueCount || vi.fn(),
     markDeleteAsValid: opts.markDeleteAsValid || vi.fn(),
