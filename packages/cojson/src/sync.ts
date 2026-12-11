@@ -646,6 +646,10 @@ export class SyncManager {
       return;
     }
 
+    // (DFP) What this node knows was synced may still be waiting to be written: without this, a
+    // reconnection reads its own stale records, and mounts and asks for what needs nothing.
+    await this.unsyncedTracker.forcePersist();
+
     await new Promise<void>((resolve, reject) => {
       // Load all persisted unsynced CoValues from storage
       this.local.storage?.getUnsyncedCoValueIDs((unsyncedCoValueIDs) => {

@@ -548,7 +548,13 @@ export class StorageApiAsync implements StorageAPI {
     updates: { id: RawCoID; peerId: PeerID; synced: boolean }[],
     done?: () => void,
   ): void {
-    this.dbClient.trackCoValuesSyncState(updates).then(() => done?.());
+    this.dbClient
+      .trackCoValuesSyncState(updates)
+      .catch((err) => {
+        // (DFP) Said and done: a shutdown waits for `done`, and it would never come
+        logger.warn("Failed to persist unsynced CoValue tracking", { err });
+      })
+      .then(() => done?.());
   }
 
   getCoValueIDs(

@@ -748,6 +748,22 @@ describe("sync state persistence", () => {
   });
 });
 
+test("content that is stored is already recorded as unsynced (DFP)", async () => {
+  // Never, as far as this test goes
+  cojsonInternals.setSyncStateTrackingBatchDelay(60_000);
+  const node = createTestNode();
+  node.setStorage(await getIndexedDBStorage());
+
+  const map = node.createGroup().createMap();
+  map.set("key", "value");
+  await node.syncManager.waitForStorageSync(map.id);
+
+  const unsynced = await new Promise<string[]>((resolve) =>
+    node.storage!.getUnsyncedCoValueIDs(resolve),
+  );
+  expect(unsynced).toContain(map.id);
+});
+
 describe("sync resumption", () => {
   test("unsynced coValues are resumed when the node is restarted", async () => {
     // Client is not connected to a sync server, so sync will not be completed

@@ -9,11 +9,11 @@ import type { StorageAPI } from "./storage/types.js";
  */
 const ANY_PEER_ID: PeerID = "any";
 
-// Flush pending updates to storage after 200ms
+// (DFP) Flush what was synced to storage after 200ms. What is unsynced does not wait: see `schedulePersist`
 let BATCH_DELAY_MS = 200;
 
 /**
- * Set the delay for flushing pending sync state updates to storage.
+ * Set the delay for flushing to storage that CoValues were synced.
  * @internal
  */
 export function setSyncStateTrackingBatchDelay(delay: number): void {
@@ -40,6 +40,8 @@ export class UnsyncedCoValuesTracker {
   // Pending updates to be persisted
   private pendingUpdates: PendingUpdate[] = [];
   private flushTimer: ReturnType<typeof setTimeout> | undefined;
+  // (DFP) The last write to storage, so a shutdown waits for one that is already under way
+  private lastFlush: Promise<void> | undefined;
 
   private storage?: StorageAPI;
 
@@ -110,9 +112,20 @@ export class UnsyncedCoValuesTracker {
   }
 
   forcePersist(): Promise<void> | undefined {
-    return this.flush();
+    this.flush();
+    return this.lastFlush;
   }
 
+  /**
+   * (DFP) The two halves are not worth the same. Losing «synced» costs asking a peer again for what
+   * it already has. Losing «unsynced» costs the change: its content is stored right away, so a
+   * page closed during the delay left content that nobody knew was missing anywhere, and it was
+   * never sent. So «unsynced» is written at the end of the current batch of local transactions
+   * (`LocalTransactionsSyncQueue`, one microtask), together with whatever was pending, and only
+   * «synced» waits.
+   *
+   * A record whose content did not make it is harmless: `resumeUnsyncedCoValues` drops it.
+   */
   private schedulePersist(id: RawCoID, peerId: PeerID, synced: boolean): void {
     const storage = this.storage;
     if (!storage) {
@@ -120,7 +133,10 @@ export class UnsyncedCoValuesTracker {
     }
 
     this.pendingUpdates.push({ id, peerId, synced });
-    if (!this.flushTimer) {
+    if (!synced) {
+      // One per update, and the first one takes them all: the rest find nothing pending
+      queueMicrotask(() => this.flush());
+    } else if (!this.flushTimer) {
       this.flushTimer = setTimeout(() => {
         this.flush();
       }, BATCH_DELAY_MS);
@@ -130,7 +146,7 @@ export class UnsyncedCoValuesTracker {
   /**
    * Flush all pending persistence updates in a batch
    */
-  private flush(): Promise<void> | undefined {
+  private flush(): void {
     if (this.flushTimer) {
       clearTimeout(this.flushTimer);
       this.flushTimer = undefined;
@@ -148,7 +164,7 @@ export class UnsyncedCoValuesTracker {
     const filteredUpdates = this.simplifyPendingUpdates(this.pendingUpdates);
     this.pendingUpdates = [];
 
-    return new Promise((resolve) => {
+    this.lastFlush = new Promise((resolve) => {
       try {
         storage.trackCoValuesSyncState(filteredUpdates, () => resolve());
       } catch (error) {

@@ -388,6 +388,8 @@ describe("full storage reconciliation", () => {
       map.set("hello", "world", "trusting");
 
       await map.core.waitForSync();
+      // (DFP) That it was synced is written with a delay: until then, another node asks again
+      await client.node.syncManager.unsyncedTracker.forcePersist();
       SyncMessagesLog.clear();
 
       const anotherClient = setupTestNode();
@@ -412,6 +414,11 @@ describe("full storage reconciliation", () => {
       map.set("hello", "world", "trusting");
 
       await map.core.waitForSync();
+
+      // (DFP) What the reconciliation is for: content on disk that nothing records as unsynced.
+      // With the record, the other node sends it by resuming it, as it should.
+      storage.stopTrackingSyncState(group.id);
+      storage.stopTrackingSyncState(map.id);
 
       const anotherClient = setupTestNode({
         enableFullStorageReconciliation: true,
@@ -476,6 +483,8 @@ describe("full storage reconciliation", () => {
       if (!storageReconciliationLock.acquired) {
         expect(storageReconciliationLock.reason).toBe("not_due");
       }
+      // (DFP) That it was synced is written with a delay: until then, another node asks again
+      await client.node.syncManager.unsyncedTracker.forcePersist();
 
       const anotherClient = setupTestNode({
         enableFullStorageReconciliation: true,
