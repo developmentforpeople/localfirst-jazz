@@ -113,7 +113,7 @@ export function getDependenciesFromContentMessage(
   return deps;
 }
 
-function safeParseChanges(value: Stringified<JsonValue[]>): JsonValue[] {
+export function safeParseChanges(value: Stringified<JsonValue[]>): JsonValue[] {
   try {
     return parseJSON(value);
   } catch (e) {

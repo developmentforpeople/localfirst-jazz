@@ -1,6 +1,7 @@
 import { UpDownCounter, ValueType, metrics } from "@opentelemetry/api";
 import type { PeerState } from "../PeerState.js";
 import type { RawCoValue } from "../coValue.js";
+import { getSessionEntriesFromContentMessage } from "../coValueContentMessage.js";
 import type { LoadMode } from "../queue/OutgoingLoadQueue.js";
 import { type ControlledAccountOrAgent } from "../coValues/account.js";
 import type { RawGroup } from "../coValues/group.js";
@@ -33,6 +34,7 @@ import {
   getDependenciesFromGroupRawTransactions,
   getDependenciesFromHeader,
 } from "./utils.js";
+import { LackedParents } from "./lackedParents.js";
 import { CoValueHeader, Transaction, VerifiedState } from "./verifiedState.js";
 import {
   MergeCommit,
@@ -96,6 +98,8 @@ export class VerifiedTransaction {
   isValid: boolean = false;
   // The error message that caused the transaction to be invalid
   validationErrorMessage: string | undefined = undefined;
+  // (DFP) Whether it is invalid only for want of a parent group: see `markUnverifiable`
+  isUnverifiable: boolean = false;
   // The previous verified transaction for the same session
   previous: VerifiedTransaction | undefined;
   // Transaction processing stage:
@@ -184,6 +188,7 @@ export class VerifiedTransaction {
   markValid() {
     const validityChanged = this.isValid === false;
     this.isValid = true;
+    this.isUnverifiable = false;
     this.validationErrorMessage = undefined;
 
     if (this.stage === "to-validate") {
@@ -199,6 +204,7 @@ export class VerifiedTransaction {
   markInvalid(errorMessage: string, attributes?: Record<string, JsonValue>) {
     const validityChanged = this.isValid === true;
     this.isValid = false;
+    this.isUnverifiable = false;
 
     this.validationErrorMessage = errorMessage;
     if (logPermissionErrors === true) {
@@ -216,6 +222,24 @@ export class VerifiedTransaction {
 
     if (this.stage === "to-validate") {
       this.stage = "validated";
+    }
+  }
+
+  /**
+   * (DFP) Invalid because the parent group that could have let its author write is not here.
+   *
+   * It is not shown, but a list has to know it was there: what others added after it hangs from it,
+   * and would go with it.
+   */
+  markUnverifiable(
+    errorMessage: string,
+    attributes?: Record<string, JsonValue>,
+  ) {
+    this.markInvalid(errorMessage, attributes);
+    this.isUnverifiable = true;
+
+    if (this.stage === "validated") {
+      this.dispatchTransaction(this);
     }
   }
 
@@ -333,7 +357,37 @@ export class CoValueCore {
   }
 
   hasMissingDependencies() {
-    return this.missingDependencies.size > 0;
+    return this.needsAnyOf(this.missingDependencies);
+  }
+
+  // (DFP) The parents this group lacks, and those of them that nobody asked had. The second never
+  // shrinks but by one arriving: asking a new peer for it does not take back what is open already.
+  private lackedParents?: LackedParents;
+  private parentsNotFound = new Set<RawCoID>();
+
+  private needsAnyOf(dependencies: Set<RawCoID>): boolean {
+    for (const id of dependencies) {
+      if (
+        !this.parentsNotFound.has(id) ||
+        !this.lackedParents?.canDoWithout(id)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * (DFP) Whether `id`, which this depends on, has not arrived. See {@link LackedParents}.
+   *
+   * Asked of `id` itself, and not only of `missingDependencies`: when it arrives it has its
+   * dependants judged again (`invalidateDependants`) before they are told it is here.
+   */
+  lacksDependency(id: RawCoID): boolean {
+    return (
+      this.missingDependencies.has(id) &&
+      !this.node.getCoValue(id).isAvailable()
+    );
   }
 
   isAvailable(): this is AvailableCoValueCore {
@@ -357,7 +411,7 @@ export class CoValueCore {
       return false;
     }
 
-    if (this.incompleteDependencies.size > 0) {
+    if (this.needsAnyOf(this.incompleteDependencies)) {
       return false;
     }
 
@@ -875,6 +929,28 @@ export class CoValueCore {
 
     for (const dependency of dependencies) {
       this.addDependency(dependency);
+    }
+
+    if (this.missingDependencies.size > 0) {
+      const header = this.verified?.header ?? newContent.header;
+
+      if (header?.ruleset.type === "group") {
+        this.lackedParents ??= new LackedParents();
+      }
+
+      // Only the first piece brings the header, and the rest may come while it still waits
+      if (this.lackedParents) {
+        this.lackedParents.read(
+          getSessionEntriesFromContentMessage(newContent).map(
+            ([sessionID, { newTransactions }]) => [sessionID, newTransactions],
+          ),
+        );
+
+        // What was waiting goes in before this piece, which may be the one that let it in
+        if (this.newContentQueue.length > 0 && !this.hasMissingDependencies()) {
+          this.notifyUpdate();
+        }
+      }
     }
   }
 
@@ -1593,7 +1669,8 @@ export class CoValueCore {
       this.toDecryptTransactions.push(transaction);
     }
 
-    if (transaction.meta) {
+    // (DFP) What an unverifiable one says of others (a first write, a merge) is not to be believed
+    if (transaction.meta && !transaction.isUnverifiable) {
       this.toParseMetaTransactions.push(transaction);
     }
   };
@@ -1865,16 +1942,24 @@ export class CoValueCore {
 
     if (!dependencyCoValue.isAvailable()) {
       this.missingDependencies.add(dependencyCoValue.id);
-      dependencyCoValue.waitFor({
-        predicate: (dependencyCoValue) => dependencyCoValue.isAvailable(),
-        onSuccess: () => {
+      dependencyCoValue.subscribe((dependencyCoValue, unsubscribe) => {
+        if (dependencyCoValue.isAvailable()) {
+          unsubscribe();
           this.missingDependencies.delete(dependencyCoValue.id);
+          this.parentsNotFound.delete(dependencyCoValue.id);
 
           if (this.missingDependencies.size === 0) {
             this.notifyUpdate(); // We want this to propagate immediately
           }
-        },
-      });
+        } else if (
+          // (DFP) Neither storage nor anybody connected has it: it may be one to do without
+          dependencyCoValue.loadingState === "unavailable" &&
+          !this.parentsNotFound.has(dependencyCoValue.id)
+        ) {
+          this.parentsNotFound.add(dependencyCoValue.id);
+          this.notifyUpdate();
+        }
+      }, true);
     }
   }
 

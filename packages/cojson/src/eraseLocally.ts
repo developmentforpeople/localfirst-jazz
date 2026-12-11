@@ -48,10 +48,11 @@ function storedHeaders(
 }
 
 /**
- * Every CoValue that cojson needs to mount the group `id`, read from storage without mounting it.
+ * Every CoValue that the group `id` depends on, read from storage without mounting it.
  *
  * ⚠ IT IS WHAT THE GROUP HAS EVER NAMED, not what it extends now. A `parent_<id>` that was later
- * revoked stays in the history, and cojson does not mount a group while one of those is missing.
+ * revoked stays in the history, and cojson asks for it: without it the group is not mounted, or it
+ * is and what others wrote through that parent is held back (`LackedParents`).
  */
 async function storedGroupNeeds(
   node: LocalNode,
@@ -124,12 +125,12 @@ function groupEdges(
  *   `groupIds` in which this account is a direct member, or this account itself. That is its own
  *   data, and what reaches it through another group it is still in.
  * - Every group that a group staying extends OR ONCE EXTENDED, even if it hangs from `groupIds`:
- *   cojson cannot mount a group without every parent its history names. So one of `groupIds` stays
+ *   without one of those the group may not open, or not whole. So one of `groupIds` stays
  *   on disk while a folder that was ever shared with it does; what is owned by it goes all the
  *   same. Until 2026-12-11 only the current parents counted: a folder shared, unshared, and its
  *   group forgotten could not be opened again.
- * - A group that cannot be mounted, because something it names is not on this disk, and what hangs
- *   from it: what it extends now cannot be told.
+ * - A group that names something that is not on this disk, and what hangs from it: cojson may not
+ *   mount it, and then what it extends now cannot be told.
  * - Accounts, and what hangs from nothing in `groupIds`.
  *
  * ⚠ BEING A DIRECT MEMBER OF A ROOT KEEPS WHAT REACHES IT. A group forgotten earlier while this
@@ -187,7 +188,7 @@ export async function eraseLocallyHangingFrom(
   /** The only groups that can hang from `groupIds`. Any other one stays, and needs none of these. */
   const related = reach(forgotten, (id) => namedBy.get(id) ?? []);
 
-  // Waiting for a group that lacks something would never end: nobody is asked for it.
+  // Waiting for a group that lacks something may never end: nobody is asked for it.
   const lacking = reach(
     [...namedBy.keys()].filter((id) => !stored.has(id)),
     (id) => namedBy.get(id) ?? [],
