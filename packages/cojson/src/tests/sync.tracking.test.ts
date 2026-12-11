@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { setSyncStateTrackingBatchDelay } from "../UnsyncedCoValuesTracker";
 import {
   blockMessageTypeOnOutgoingPeer,
@@ -288,6 +288,103 @@ describe("sync state persistence", () => {
     expect(unsyncedCoValueIDs).toHaveLength(2);
     expect(unsyncedCoValueIDs).toContain(map.id);
     expect(unsyncedCoValueIDs).toContain(group.id);
+  });
+});
+
+// (DFP) The content is stored as soon as it is written. A record of what is unsent that came later
+// left, in between, content nobody knew was missing anywhere: a page closed there never sent it.
+describe("a CoValue is recorded as unsynced without waiting for the batch delay", () => {
+  const recorded = (node: ReturnType<typeof setupTestNode>["node"]) =>
+    new Promise<string[]>((resolve) =>
+      node.storage!.getUnsyncedCoValueIDs(resolve),
+    );
+  const nextTask = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+  beforeEach(() => {
+    // Never, as far as these tests go
+    setSyncStateTrackingBatchDelay(60_000);
+  });
+
+  test("it is in storage as soon as it is written", async () => {
+    const { node: client, addStorage } = setupTestNode({ connected: false });
+    addStorage();
+
+    const group = client.createGroup();
+    const map = group.createMap();
+    map.set("key", "value");
+    await nextTask();
+
+    expect((await recorded(client)).sort()).toEqual([group.id, map.id].sort());
+  });
+
+  test("what is written together is recorded together", async () => {
+    const { node: client, addStorage } = setupTestNode({ connected: false });
+    const { storage } = addStorage();
+    const track = vi.spyOn(storage, "trackCoValuesSyncState");
+
+    const group = client.createGroup();
+    for (let i = 0; i < 100; i++) group.createMap().set("key", "value");
+    await nextTask();
+
+    expect(track).toHaveBeenCalledTimes(1);
+    expect(track.mock.calls[0]![0]).toHaveLength(101);
+  });
+
+  test("that it was synced still waits, and a new change in between is not lost", async () => {
+    const { node: client, addStorage } = setupTestNode({ connected: false });
+    const { storage } = addStorage();
+    const { unsyncedTracker } = client.syncManager;
+
+    const map = client.createGroup().createMap();
+    map.set("key", "value");
+    await nextTask();
+    const track = vi.spyOn(storage, "trackCoValuesSyncState");
+
+    unsyncedTracker.remove(map.id);
+    await nextTask();
+    expect(track).not.toHaveBeenCalled();
+
+    unsyncedTracker.add(map.id);
+    await nextTask();
+    expect(await recorded(client)).toContain(map.id);
+  });
+
+  test("a shutdown waits for a record that is already being written", async () => {
+    const { node: client, addStorage } = setupTestNode({ connected: false });
+    const { storage } = addStorage();
+    let written = () => {};
+    vi.spyOn(storage, "trackCoValuesSyncState").mockImplementation(
+      (_updates, done) => {
+        written = () => done?.();
+      },
+    );
+
+    client.createGroup();
+    await nextTask();
+
+    let closed = false;
+    const shutdown = client.gracefulShutdown().then(() => (closed = true));
+    await nextTask();
+    expect(closed).toBe(false);
+
+    written();
+    await shutdown;
+  });
+
+  test("a record that could not be written does not hold the shutdown", async () => {
+    const { node: client, addAsyncStorage } = setupTestNode({
+      connected: false,
+    });
+    const { storage } = await addAsyncStorage();
+    // @ts-expect-error dbClient is private
+    vi.spyOn(storage.dbClient, "trackCoValuesSyncState").mockRejectedValue(
+      new Error("disk full"),
+    );
+
+    client.createGroup();
+    await nextTask();
+
+    await client.gracefulShutdown();
   });
 });
 
