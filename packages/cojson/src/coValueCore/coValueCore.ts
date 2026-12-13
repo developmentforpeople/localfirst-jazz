@@ -503,10 +503,13 @@ export class CoValueCore {
    * Removes the CoValue content from memory but keeps a shell with cached knownState.
    * This enables accurate LOAD requests during peer reconciliation.
    *
+   * (DFP) `{ forget: true }` keeps the shell as `onlyKnownState`, not an interest of this node's
+   * own — see `LocalNode.internalUnmountCoValue`.
+   *
    * @returns true if the coValue was successfully unmounted, false otherwise
    */
-  unmount(): boolean {
-    return this.node.internalUnmountCoValue(this.id);
+  unmount(options?: { forget?: boolean }): boolean {
+    return this.node.internalUnmountCoValue(this.id, options);
   }
 
   /**
@@ -556,6 +559,21 @@ export class CoValueCore {
     // previousState will be 'unknown', newState will be 'garbageCollected'
     const previousState = this.loadingState;
     this.#lastKnownStateSource = "garbageCollected";
+    this.#lastKnownState = knownState;
+    this.updateCounter(previousState);
+  }
+
+  /**
+   * (DFP) Initialize this CoValueCore as an `onlyKnownState` shell: what this node knows of a
+   * CoValue that is not an interest of its own. See `forget` in `LocalNode.internalUnmountCoValue`.
+   */
+  setOnlyKnownState(knownState: CoValueKnownState) {
+    if (!this.node.storage) {
+      return;
+    }
+
+    const previousState = this.loadingState;
+    this.#lastKnownStateSource = "onlyKnownState";
     this.#lastKnownState = knownState;
     this.updateCounter(previousState);
   }
