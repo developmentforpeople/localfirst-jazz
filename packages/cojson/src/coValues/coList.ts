@@ -243,7 +243,7 @@ export class RawCoList<
         continue;
       }
 
-      const { txID, changes, madeAt, isValid } = tx;
+      const { txID, changes, madeAt, isValid, isUnverifiable } = tx;
 
       if (
         isValid &&
@@ -259,7 +259,8 @@ export class RawCoList<
       }
 
       // Only track valid transactions for the lastValidTransaction/oldestValidTransaction
-      if (isValid) {
+      // (DFP) And the unverifiable ones: a valid item may have come before the one it hangs from
+      if (isValid || isUnverifiable) {
         lastValidTransaction = Math.max(lastValidTransaction ?? 0, madeAt);
         oldestValidTransaction = Math.min(
           oldestValidTransaction ?? Infinity,
@@ -317,6 +318,9 @@ export class RawCoList<
             }
           }
         } else if (change.op === "del") {
+          // (DFP) Whoever only could read must not take items away
+          if (isUnverifiable) continue;
+
           this.pushDeletionsByInsertionEntry(change.insertion, {
             madeAt,
             deletionID: opID,

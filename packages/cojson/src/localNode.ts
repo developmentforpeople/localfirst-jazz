@@ -235,9 +235,19 @@ export class LocalNode {
    * Unmount a CoValue from memory, keeping a shell with cached knownState.
    * This enables accurate LOAD requests during peer reconciliation.
    *
+   * (DFP) `forget` leaves an `onlyKnownState` shell instead: known, but not an interest of this
+   * node's own, so the join sweep does not pass it to `symmetric` peers. For a one-off read (a
+   * walk that measures, exports or downloads), whose `garbageCollected` shell made every device
+   * that joined later pay a LOAD for it. Not deleting the entry is on purpose: its known state is
+   * what answers a duplicate piece from a peer without mounting anything (`alreadyHasContent`).
+   * Same gates; see `tests/unmountForget.test.ts`.
+   *
    * @returns true if the coValue was successfully unmounted, false otherwise
    */
-  internalUnmountCoValue(id: RawCoID): boolean {
+  internalUnmountCoValue(
+    id: RawCoID,
+    { forget = false }: { forget?: boolean } = {},
+  ): boolean {
     const coValue = this.coValues.get(id);
 
     if (!coValue) {
@@ -266,9 +276,13 @@ export class LocalNode {
     // Handle counter: decrement old coValue's state
     coValue.decrementLoadingStateCounter();
 
-    // Create new shell CoValueCore in garbageCollected state
+    // Create new shell CoValueCore in garbageCollected state, or (DFP) onlyKnownState if forgotten
     const shell = new CoValueCore(id, this);
-    shell.setGarbageCollectedState(lastKnownState);
+    if (forget) {
+      shell.setOnlyKnownState(lastKnownState);
+    } else {
+      shell.setGarbageCollectedState(lastKnownState);
+    }
 
     // Single map update (replacing old with shell)
     this.coValues.set(id, shell);

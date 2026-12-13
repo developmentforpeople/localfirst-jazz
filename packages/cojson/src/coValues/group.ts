@@ -463,6 +463,8 @@ export class RawGroup<
       const role = entry.getAtTime(this.atTimeFilter);
 
       if (!role || role === "revoked") continue;
+      // (DFP) Not here: it gives nobody a role. See `LackedParents`
+      if (this.core.lacksDependency(parentGroupId)) continue;
 
       const parentGroup = this.getParentGroup(parentGroupId, this.atTimeFilter);
       const parentRole = parentGroup.roleOfInternal(accountID);
@@ -485,6 +487,29 @@ export class RawGroup<
     }
 
     return roleInfo;
+  }
+
+  /**
+   * (DFP) Whether a parent that counts here, at the time of this view, is not on this node: what
+   * role it gave, and to whom, cannot be told.
+   *
+   * @internal
+   */
+  lacksParentGroup(): boolean {
+    for (const [parentGroupId, entry] of this.parentGroupsChanges.entries()) {
+      const role = entry.getAtTime(this.atTimeFilter);
+
+      if (!role || role === "revoked") continue;
+
+      if (
+        this.core.lacksDependency(parentGroupId) ||
+        this.getParentGroup(parentGroupId, this.atTimeFilter).lacksParentGroup()
+      ) {
+        return true;
+      }
+    }
+
+    return false;
   }
 
   getParentGroup(id: CoID<RawGroup>, atTime?: number) {
@@ -952,6 +977,9 @@ export class RawGroup<
     // try to find revelation to parent group read keys
     // Use parentGroupsChanges cache instead of iterating through all keys
     for (const parentGroupID of this.parentGroupsChanges.keys()) {
+      // (DFP) Not here: what it could open stays closed. See `LackedParents`
+      if (core.lacksDependency(parentGroupID)) continue;
+
       const parentGroup = core.node.expectCoValueLoaded(
         parentGroupID,
         "Expected parent group to be loaded",

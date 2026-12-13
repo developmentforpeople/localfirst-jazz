@@ -10,6 +10,7 @@ import {
   isInheritableRole,
   isSelfExtension,
 } from "./coValues/group.js";
+import { isContentOnlyParentRole } from "./coValueCore/lackedParents.js";
 import { KeyID, SealerID } from "./crypto/crypto.js";
 import {
   AgentID,
@@ -142,7 +143,11 @@ export function determineValidTransactions(coValue: CoValueCore): void {
         transactorRoleAtTxTime !== "writer" &&
         transactorRoleAtTxTime !== "writeOnly"
       ) {
-        tx.markInvalid("Transactor has no write permissions", {
+        // (DFP) It could have them through a parent that is not here: not shown, and not forgotten
+        const mark = groupAtTime.lacksParentGroup()
+          ? "markUnverifiable"
+          : "markInvalid";
+        tx[mark]("Transactor has no write permissions", {
           transactor: tx.author,
           transactorRole: transactorRoleAtTxTime ?? "undefined",
         });
@@ -351,6 +356,15 @@ function determineValidTransactionsForGroup(
       }
 
       const parentGroupId = getParentGroupId(change.key);
+
+      // (DFP) The group was mounted without it: `LackedParents` says when, and why it is safe
+      if (
+        coValue.lacksDependency(parentGroupId) &&
+        isContentOnlyParentRole(change.value)
+      ) {
+        transaction.markValid();
+        continue;
+      }
 
       const parentGroupCore = coValue.node.expectCoValueLoaded(
         parentGroupId,

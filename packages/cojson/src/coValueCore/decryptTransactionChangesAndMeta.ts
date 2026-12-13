@@ -5,7 +5,7 @@ export function decryptTransactionChangesAndMeta(
   transaction: VerifiedTransaction,
 ) {
   if (
-    !transaction.isValid ||
+    (!transaction.isValid && !transaction.isUnverifiable) ||
     transaction.tx.privacy === "trusting" // Trusting transactions are already decrypted
   ) {
     return;
