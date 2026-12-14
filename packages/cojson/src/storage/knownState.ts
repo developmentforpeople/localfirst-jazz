@@ -7,6 +7,20 @@ import {
 } from "../knownState.js";
 
 /**
+ * (DFP) What a wait for storage gets when it can no longer be told that what it waited for is on
+ * disk: the storage closed (`StorageKnownState.close()`) or its node shut down
+ * (`SyncManager.waitForStorageSync`). Rejecting, not resolving: nobody may be told that something
+ * is on disk when it is not.
+ */
+export class StorageClosedError extends Error {
+  override name = "StorageClosedError";
+
+  constructor(id: string) {
+    super(`The storage closed without confirming that ${id} is stored`);
+  }
+}
+
+/**
  * Track how much data we have stored inside our storage
  * and provides the API to wait for the data to be fully stored.
  */
@@ -46,7 +60,7 @@ export class StorageKnownState {
    * subscription to the CoValue would stop it leaving memory, and a file in blocks is meant to go
    * through one block at a time. Unlike `waitForSyncRequests`, these outlive the CoValue's unmount
    * (`deleteKnownState`): the blocks of a file being received come and go many times while the
-   * file is on screen. Only `clear()`, on close, drops them.
+   * file is on screen. Only `close()` drops them.
    */
   updateListeners = new Map<
     string,
@@ -93,6 +107,7 @@ export class StorageKnownState {
     Set<{
       knownState: CoValueKnownState;
       resolve: (value: void) => void;
+      reject: (error: Error) => void;
     }>
   >();
 
@@ -105,7 +120,7 @@ export class StorageKnownState {
     const requests = this.waitForSyncRequests.get(id) || new Set();
     this.waitForSyncRequests.set(id, requests);
 
-    return new Promise<void>((resolve) => {
+    return new Promise<void>((resolve, reject) => {
       const unsubscribe = coValue.subscribe((coValue) => {
         req.knownState = coValue.knownState();
         this.handleUpdate(id, this.getKnownState(id));
@@ -116,7 +131,16 @@ export class StorageKnownState {
         unsubscribe();
       };
 
-      const req = { knownState: initialKnownState, resolve: handleResolve };
+      const handleReject = (error: Error) => {
+        reject(error);
+        unsubscribe();
+      };
+
+      const req = {
+        knownState: initialKnownState,
+        resolve: handleResolve,
+        reject: handleReject,
+      };
 
       requests.add(req);
     });
@@ -131,7 +155,18 @@ export class StorageKnownState {
     this.waitForSyncRequests.delete(id);
   }
 
-  clear() {
+  /**
+   * (DFP) Called once the storage has stored everything it had queued, so a wait still pending
+   * here waits for something this storage will not write: it rejects. It used to drop them
+   * unsettled, and whoever awaited hung forever.
+   */
+  close() {
+    for (const [id, requests] of this.waitForSyncRequests) {
+      for (const request of requests) {
+        request.reject(new StorageClosedError(id));
+      }
+    }
+
     this.knownStates.clear();
     this.waitForSyncRequests.clear();
     this.updateListeners.clear();

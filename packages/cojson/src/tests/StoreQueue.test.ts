@@ -146,18 +146,35 @@ describe("StoreQueue", () => {
     });
   });
 
-  describe("drain", () => {
-    test("should remove all entries from queue", () => {
+  describe("close", () => {
+    // (DFP) It used to throw the queued entries away (`storageClose.test.ts`).
+    test("stores the entries already queued, and takes no more", async () => {
       const { storeQueue, mockCorrectionCallback } = setup();
-      const data1 = createMockNewContentMessage("co1");
-      const data2 = createMockNewContentMessage("co2");
+      const stored: string[] = [];
 
-      storeQueue.push(data1, mockCorrectionCallback);
-      storeQueue.push(data2, mockCorrectionCallback);
+      storeQueue.push(
+        createMockNewContentMessage("co1"),
+        mockCorrectionCallback,
+      );
+      storeQueue.processQueue(async (data) => {
+        await Promise.resolve();
+        stored.push(data.id);
+      });
+      storeQueue.push(
+        createMockNewContentMessage("co2"),
+        mockCorrectionCallback,
+      );
 
-      storeQueue.close();
+      const closed = storeQueue.close();
+      storeQueue.push(
+        createMockNewContentMessage("co3"),
+        mockCorrectionCallback,
+      );
+      await closed;
 
+      expect(stored).toEqual(["co1", "co2"]);
       expect(storeQueue.pull()).toBeUndefined();
+      expect(storeQueue.processing).toBe(false);
     });
 
     test("should handle empty queue", () => {

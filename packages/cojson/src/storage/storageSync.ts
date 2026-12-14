@@ -583,7 +583,7 @@ export class StorageApiSync implements StorageAPI {
   close() {
     this.deletedCoValuesEraserScheduler?.dispose();
     this.inMemoryCoValues.clear();
-    this.knownStates.clear();
+    this.knownStates.close();
     return undefined;
   }
 }

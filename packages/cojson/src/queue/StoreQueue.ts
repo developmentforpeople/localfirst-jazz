@@ -62,8 +62,15 @@ export class StoreQueue {
     return this.queue.shift();
   }
 
-  processing = false;
-  lastCallback: Promise<unknown> | undefined;
+  /**
+   * (DFP) The run that is storing this queue, until it has stored the last entry. `close()` hands
+   * it out, so whoever closes knows when everything queued before is on disk.
+   */
+  private run: Promise<void> | undefined;
+
+  get processing() {
+    return this.run !== undefined;
+  }
 
   processQueue(
     callback: (
@@ -76,7 +83,10 @@ export class StoreQueue {
       return;
     }
 
-    this.processing = true;
+    let runEnded!: () => void;
+    this.run = new Promise((resolve) => {
+      runEnded = resolve;
+    });
 
     return StoreQueue.manager.schedule(this, async () => {
       let entry: StoreQueueEntry | undefined;
@@ -85,23 +95,25 @@ export class StoreQueue {
         const { data, correctionCallback, done } = entry;
 
         try {
-          this.lastCallback = callback(data, correctionCallback, done);
-          await this.lastCallback;
+          await callback(data, correctionCallback, done);
         } catch (err) {
           logger.error("Error processing message in store queue", { err });
         }
       }
 
-      this.lastCallback = undefined;
-      this.processing = false;
+      this.run = undefined;
+      runEnded();
     });
   }
 
-  close() {
+  /**
+   * (DFP) Takes no more entries, and STORES THE ONES ALREADY QUEUED: the returned promise resolves
+   * once the last of them is on disk. It used to throw them away, and a node shut down in the middle
+   * of a long write (an import, a file in blocks) lost the tail of it.
+   */
+  close(): Promise<void> | undefined {
     this.closed = true;
 
-    while (this.pull()) {}
-
-    return this.lastCallback;
+    return this.run;
   }
 }
