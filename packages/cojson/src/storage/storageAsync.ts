@@ -193,7 +193,19 @@ export class StorageApiAsync implements StorageAPI {
       );
     }
 
-    for (const sessionRow of allCoValueSessions) {
+    /**
+     * (DFP) Whether `message` continues a read whose coValue left memory after its first chunk, as
+     * the node says with `onCoValueUnmounted`. Nobody holds what such a chunk continues, and it
+     * carries the header, so it would mount an empty core that it does not fit ("Invalid state
+     * assumed when handling new content from storage", once per chunk). The rest is not read. The
+     * first chunk always goes: it is what mounts the coValue, and whoever asked waits for it.
+     */
+    const continuesAReadThatLeftMemory = (message: NewContentMessage) =>
+      contentStreaming &&
+      !message.expectContentUntil &&
+      !this.inMemoryCoValues.has(coValueRow.id);
+
+    reading: for (const sessionRow of allCoValueSessions) {
       const signatures = signaturesBySession.get(sessionRow.sessionID) || [];
 
       let idx = 0;
@@ -213,6 +225,8 @@ export class StorageApiAsync implements StorageAPI {
           idx,
           signature.idx,
         );
+
+        if (continuesAReadThatLeftMemory(contentMessage)) break reading;
 
         collectNewTxs({
           newTxsInSession,
@@ -244,7 +258,10 @@ export class StorageApiAsync implements StorageAPI {
 
     // If there is no new content but steaming is not active, it's the case for a coValue with the header but no transactions
     // For streaming the push has already been done in the loop above
-    if (hasNewContent || !contentStreaming) {
+    if (
+      (hasNewContent || !contentStreaming) &&
+      !continuesAReadThatLeftMemory(contentMessage)
+    ) {
       await this.pushContentWithDependencies(
         coValueRow,
         contentMessage,

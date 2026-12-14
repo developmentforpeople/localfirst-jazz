@@ -206,6 +206,51 @@ describe("StorageApiAsync", () => {
       const groupOnNode = await loadCoValueOrFail(client.node, group.id);
       expect(groupOnNode.get("everyone")).toEqual("reader");
     });
+
+    test("(DFP) stops a read by chunks once the coValue is unmounted, and still answers found", async () => {
+      const dbPath = getDbPath();
+      const fixtures = setupTestNode();
+      await fixtures.addAsyncStorage({
+        ourName: "test",
+        storageName: "test-storage",
+        filename: dbPath,
+      });
+
+      const map = fixtures.node.createGroup().createMap();
+      fillCoMapWithLargeData(map);
+      await map.core.waitForSync();
+
+      const client = setupTestNode();
+      const { storage } = await client.addAsyncStorage({
+        ourName: "test",
+        storageName: "test-storage",
+        filename: dbPath,
+      });
+      // Whether each chunk of `map` delivered is the first one, the one that announces the rest.
+      const chunksOfMap = async (unmountOnFirst: boolean) => {
+        const chunks: boolean[] = [];
+        const done = vi.fn();
+        await storage.load(
+          map.id,
+          (content) => {
+            if (content.id !== map.id) return;
+            chunks.push(content.expectContentUntil !== undefined);
+            // What the node does when it lets the coValue go with the rest still on its way.
+            if (unmountOnFirst) storage.onCoValueUnmounted(map.id);
+          },
+          done,
+        );
+        expect(done).toHaveBeenCalledWith(true);
+        storage.onCoValueUnmounted(map.id);
+        return chunks;
+      };
+
+      // Read whole, it comes in several chunks: there is a rest to stop.
+      expect((await chunksOfMap(false)).length).toBeGreaterThan(1);
+
+      // Each further chunk carries the header and would mount an empty core it does not fit.
+      expect(await chunksOfMap(true)).toEqual([true]);
+    });
   });
 
   describe("store", () => {
