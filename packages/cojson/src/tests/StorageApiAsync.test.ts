@@ -643,6 +643,8 @@ describe("StorageApiAsync", () => {
 
       await new Promise<void>(queueMicrotask);
 
+      // (DFP) Closing stores what is already queued, so Core2's correction below now runs instead
+      // of being thrown away with the queue (`storageClose.test.ts`).
       await storage.close();
       const knownState = JSON.parse(
         JSON.stringify(storage.getKnownState(core.id)),
@@ -668,6 +670,8 @@ describe("StorageApiAsync", () => {
           "test -> test-storage | CONTENT Core2 header: false new: After: 2 New: 1",
           "test-storage -> test | KNOWN CORRECTION Core sessions: empty",
           "test -> test-storage | CONTENT Core header: true new: After: 0 New: 3",
+          "test-storage -> test | KNOWN CORRECTION Core2 sessions: empty",
+          "test -> test-storage | CONTENT Core2 header: true new: After: 0 New: 3",
           "test -> test-storage | CONTENT Core header: false new: After: 3 New: 1",
           "test -> test-storage | CONTENT Core2 header: false new: After: 3 New: 1",
           "test -> test-storage | CONTENT Core header: false new: After: 4 New: 1",

@@ -36,6 +36,7 @@ import {
   peerHasAllContent,
 } from "./knownState.js";
 import { StorageAPI } from "./storage/index.js";
+import { StorageClosedError } from "./storage/knownState.js";
 
 export type SyncMessage =
   | LoadMessage
@@ -2160,7 +2161,23 @@ export class SyncManager {
     });
   }
 
+  /**
+   * (DFP) Set once by `gracefulShutdown()`, and never unset: a node shut down writes nothing more
+   * to its storage. Not the storage's own `closed`: a closed storage can be handed to a new node
+   * and go on reading, so what it holds can still grow.
+   */
+  private shutDown = false;
+
+  /**
+   * (DFP) On a node that has shut down this REJECTS: nothing it writes reaches its storage any
+   * more, so the wait would never be settled. A wait asked before is settled by the storage's
+   * close (`StorageKnownState.close()`).
+   */
   waitForStorageSync(id: RawCoID) {
+    if (this.shutDown && this.local.storage) {
+      return Promise.reject(new StorageClosedError(id));
+    }
+
     return this.local.storage?.waitForSync(id, this.local.getCoValue(id));
   }
 
@@ -2207,6 +2224,8 @@ export class SyncManager {
    * @returns Promise of the current pending store operation, if any.
    */
   gracefulShutdown(): Promise<void> | undefined {
+    this.shutDown = true;
+
     for (const peer of Object.values(this.peers)) {
       peer.gracefulShutdown();
     }

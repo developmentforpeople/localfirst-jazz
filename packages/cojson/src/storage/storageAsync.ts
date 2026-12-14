@@ -380,9 +380,6 @@ export class StorageApiAsync implements StorageAPI {
     correctionCallback: CorrectionCallback,
   ): Promise<boolean> {
     this.interruptEraser("store");
-    if (this.storeQueue.closed) {
-      return false;
-    }
 
     const id = msg.id;
     const storedCoValueRowID = await this.dbClient.upsertCoValue(
@@ -618,10 +615,15 @@ export class StorageApiAsync implements StorageAPI {
     this.knownStates.deleteKnownState(id);
   }
 
-  close() {
+  /**
+   * (DFP) Stores what was already queued BEFORE forgetting what it knows: the waits that writing it
+   * settles have to be settled first, and only the ones left over are rejected
+   * (`StorageKnownState.close()`). It used to clear first and throw the queue away.
+   */
+  async close() {
     this.deletedCoValuesEraserScheduler?.dispose();
+    await this.storeQueue.close();
     this.inMemoryCoValues.clear();
-    this.knownStates.clear();
-    return this.storeQueue.close();
+    this.knownStates.close();
   }
 }
