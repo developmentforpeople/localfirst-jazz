@@ -61,6 +61,12 @@ export class LocalTransactionsSyncQueue {
   }
 
   private nextBatchScheduled = false;
+
+  /** (DFP) Whether some local transaction is in memory only: `sync` has not been given it yet. */
+  get hasUnsyncedTransactions() {
+    return this.nextBatchScheduled;
+  }
+
   scheduleNextBatch() {
     if (this.nextBatchScheduled) return;
 

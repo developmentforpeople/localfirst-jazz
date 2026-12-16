@@ -1,6 +1,9 @@
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { WasmCrypto } from "../crypto/WasmCrypto.js";
 import { LocalNode } from "../localNode";
+import type { RawCoID } from "../ids.js";
+import { ConnectedPeerChannel } from "../streamUtils.js";
+import type { PendingContentSource } from "../sync.js";
 import {
   SyncMessagesLog,
   getSyncServerConnectedPeer,
@@ -254,6 +257,154 @@ describe("local store durability window", () => {
     );
 
     expect(events).toEqual([true]);
+  });
+});
+
+/**
+ * (DFP) Content leaves through `OutgoingPeerChannel.pullContent` without `trySendToPeer`, so the
+ * window has to open there too. The transport is the test itself: nothing goes out until it calls
+ * `next()`, and what `next()` resolves with is what a real transport would put on the wire.
+ */
+describe("local store durability window, with a peer that pulls its content (DFP)", () => {
+  function connectPullingPeer(node: LocalNode) {
+    let source!: PendingContentSource;
+    node.syncManager.addPeer({
+      id: "puller",
+      role: "server",
+      persistent: true,
+      incoming: new ConnectedPeerChannel(),
+      outgoing: {
+        push() {},
+        pullContent(contentSource) {
+          source = contentSource;
+          return () => {};
+        },
+        close() {},
+        onClose() {},
+      },
+    });
+
+    const next = () => source.next();
+    const pullAll = async () => {
+      while (await next());
+    };
+    return { next, pullAll };
+  }
+
+  /** `waitForStorageSync` resolves on the known state, some microtasks before the last `done`. */
+  async function stored(node: LocalNode, id: RawCoID) {
+    await node.syncManager.waitForStorageSync(id);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
+  function recordWindow(node: LocalNode) {
+    const events: boolean[] = [];
+    node.syncManager.onLocalStoreDurabilityChange = (hasPending) => {
+      events.push(hasPending);
+    };
+    return events;
+  }
+
+  test("opens before the content is handed over and closes when storage drains", async () => {
+    const client = setupTestNode();
+    await client.addAsyncStorage();
+    const { next } = connectPullingPeer(client.node);
+    const events = recordWindow(client.node);
+
+    const map = client.node.createGroup().createMap();
+    map.set("hello", "world", "trusting");
+    // Handed to storage, and not written yet: async storage needs more than a microtask
+    await Promise.resolve();
+    expect(events).toEqual([]);
+
+    expect((await next())?.action).toBe("content");
+    expect(events).toEqual([true]);
+
+    await stored(client.node, map.id);
+    await waitFor(() => expect(events).toEqual([true, false]));
+  });
+
+  test("opens for a write that storage has not been handed yet", async () => {
+    const client = setupTestNode();
+    await client.addAsyncStorage();
+    const { next, pullAll } = connectPullingPeer(client.node);
+    const map = client.node.createGroup().createMap();
+    map.set("base", 1, "trusting");
+    await stored(client.node, map.id);
+    await pullAll();
+
+    // Owed and on disk: no local store is pending
+    map.set("stored", 1, "trusting");
+    await stored(client.node, map.id);
+    const events = recordWindow(client.node);
+
+    // In memory at once, handed to storage a microtask later. The transport asks in between, and
+    // what it gets is computed from memory, with both writes.
+    map.set("unstored", 1, "trusting");
+    const piece = await next();
+
+    const session = piece?.new[client.node.currentSessionID];
+    expect(session?.newTransactions).toHaveLength(2);
+    expect(events[0]).toBe(true);
+    await waitFor(() => expect(events).toEqual([true, false]));
+  });
+
+  test("stays open when an older store ends before storage is handed what went out", async () => {
+    const client = setupTestNode();
+    const { storage } = await client.addAsyncStorage();
+    const { next, pullAll } = connectPullingPeer(client.node);
+    const map = client.node.createGroup().createMap();
+    map.set("base", 1, "trusting");
+    await stored(client.node, map.id);
+    await pullAll();
+
+    const stores: Array<() => void> = [];
+    storage.store = async (_content, _correction, done) => {
+      stores.push(done!);
+    };
+    const events = recordWindow(client.node);
+
+    map.set("first", 1, "trusting");
+    await Promise.resolve();
+    await next();
+    expect(events).toEqual([true]);
+
+    map.set("second", 1, "trusting");
+    const pulled = next();
+    expect(stores).toHaveLength(1);
+    stores[0]!();
+    expect((await pulled)?.action).toBe("content");
+    expect(events).toEqual([true]);
+
+    stores[1]!();
+    expect(events).toEqual([true, false]);
+  });
+
+  test("does not open when what goes out is already on disk", async () => {
+    const client = setupTestNode();
+    await client.addAsyncStorage();
+    const { next } = connectPullingPeer(client.node);
+    const events = recordWindow(client.node);
+
+    const map = client.node.createGroup().createMap();
+    map.set("hello", "world", "trusting");
+    await stored(client.node, map.id);
+
+    expect((await next())?.action).toBe("content");
+    expect(events).toEqual([]);
+  });
+
+  test("does not open without storage: there is nothing to fall behind", async () => {
+    const client = setupTestNode();
+    const { next } = connectPullingPeer(client.node);
+    const map = client.node.createGroup().createMap();
+    map.set("owed", 1, "trusting");
+    await Promise.resolve();
+    const events = recordWindow(client.node);
+
+    map.set("unsynced", 1, "trusting");
+    expect((await next())?.action).toBe("content");
+    expect(events).toEqual([]);
   });
 });
 

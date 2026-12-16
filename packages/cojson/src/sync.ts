@@ -1126,7 +1126,8 @@ export class SyncManager {
     if (msg.action === "content") {
       // Content leaves the node from several paths (local-transaction sync,
       // reconnection reconciliation, corrections). This is the single choke
-      // point for all of them, so the durability window is opened here: if any
+      // point for all of them ((DFP) but what a transport pulls: see
+      // `PeerPendingContent.next`), so the durability window is opened here: if any
       // local store is still pending when content goes out, the session must
       // be marked unsafe to reuse until storage drains.
       this.openLocalStoreDurabilityWindow();
@@ -1904,17 +1905,36 @@ export class SyncManager {
     }
   }
 
+  /**
+   * (DFP) A transaction is in memory a microtask before `syncContent` hands it to storage and counts
+   * it, and a transport that pulls in between takes it along. So what still waits in `syncQueue` is
+   * pending too: its store is on its way, and the `done` of that store closes the window. Without
+   * storage nothing would close it, and there is nothing to fall behind.
+   */
+  private get hasPendingLocalStores() {
+    return (
+      this.pendingLocalStores > 0 ||
+      (this.local.storage !== undefined &&
+        this.syncQueue.hasUnsyncedTransactions)
+    );
+  }
+
   private handleLocalStoreDone = () => {
     this.pendingLocalStores--;
 
-    if (this.pendingLocalStores === 0 && this.localStoreDurabilityWindowOpen) {
+    if (!this.hasPendingLocalStores && this.localStoreDurabilityWindowOpen) {
       this.localStoreDurabilityWindowOpen = false;
       this.emitLocalStoreDurabilityChange(false);
     }
   };
 
-  private openLocalStoreDurabilityWindow() {
-    if (this.pendingLocalStores > 0 && !this.localStoreDurabilityWindowOpen) {
+  /**
+   * Called right before content leaves the node, with what it carries already taken from memory.
+   * (DFP) From two places: `trySendToPeer`, for what is pushed, and `PeerPendingContent.next`, for
+   * what a transport pulls.
+   */
+  openLocalStoreDurabilityWindow() {
+    if (this.hasPendingLocalStores && !this.localStoreDurabilityWindowOpen) {
       this.localStoreDurabilityWindowOpen = true;
       this.emitLocalStoreDurabilityChange(true);
     }
