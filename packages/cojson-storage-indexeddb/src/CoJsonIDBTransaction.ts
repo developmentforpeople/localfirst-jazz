@@ -32,6 +32,12 @@ export class CoJsonIDBTransaction {
   failed = false;
   done = false;
 
+  /**
+   * (DFP) How each transaction opened here ended: `getObjectStore` opens another one when the
+   * browser has already ended the last.
+   */
+  private commits: Promise<void>[] = [];
+
   constructor(
     public db: IDBDatabase,
     // The object stores this transaction will operate on
@@ -41,18 +47,37 @@ export class CoJsonIDBTransaction {
   }
 
   refresh() {
-    this.tx = this.db.transaction(this.storeNames, "readwrite");
+    const tx = this.db.transaction(this.storeNames, "readwrite");
+    this.tx = tx;
 
-    this.tx.oncomplete = () => {
-      this.done = true;
-    };
-    this.tx.onabort = () => {
-      this.done = true;
-    };
+    const commit = new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => {
+        this.done = true;
+        resolve();
+      };
+      tx.onabort = () => {
+        this.done = true;
+        reject(tx.error ?? new Error("The IndexedDB transaction was aborted"));
+      };
+    });
+    // Whoever does not ask for it must not get an unhandled rejection
+    commit.catch(() => {});
+    this.commits.push(commit);
+  }
+
+  /**
+   * (DFP) Resolves once everything written is committed, and rejects if it is not: a transaction
+   * can still abort after all its requests have succeeded, and only then is it known.
+   */
+  async committed() {
+    await Promise.all(this.commits);
   }
 
   rollback() {
-    this.tx.abort();
+    // A failed request has aborted it already, and aborting twice throws
+    if (!this.failed) {
+      this.tx.abort();
+    }
   }
 
   getObjectStore(name: StoreName) {
@@ -162,8 +187,16 @@ export function putIndexedDbStore<T, O extends IDBValidKey>(
     };
 
     request.onsuccess = () => {
-      resolve(request.result as O);
       tx.commit();
+    };
+
+    // (DFP) Not on `request.onsuccess`: see `CoJsonIDBTransaction.committed`
+    tx.oncomplete = () => {
+      resolve(request.result as O);
+    };
+
+    tx.onabort = () => {
+      reject(tx.error);
     };
   });
 }

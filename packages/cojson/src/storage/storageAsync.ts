@@ -417,6 +417,8 @@ export class StorageApiAsync implements StorageAPI {
     let invalidAssumptions = false;
 
     for (const sessionID of Object.keys(msg.new) as SessionID[]) {
+      let storedLastIdx: number | undefined;
+
       await this.dbClient.transaction(async (tx) => {
         const sessionRow = await tx.getSingleCoValueSession(
           storedCoValueRowID,
@@ -441,16 +443,20 @@ export class StorageApiAsync implements StorageAPI {
         if (lastIdx < after) {
           invalidAssumptions = true;
         } else {
-          const newLastIdx = await this.putNewTxs(
+          storedLastIdx = await this.putNewTxs(
             tx,
             msg,
             sessionID,
             sessionRow,
             storedCoValueRowID,
           );
-          setSessionCounter(knownState.sessions, sessionID, newLastIdx);
         }
       });
+
+      // (DFP) Out of the transaction: until it commits, nothing of it is on disk
+      if (storedLastIdx !== undefined) {
+        setSessionCounter(knownState.sessions, sessionID, storedLastIdx);
+      }
     }
 
     this.inMemoryCoValues.add(id);
@@ -620,7 +626,13 @@ export class StorageApiAsync implements StorageAPI {
   eraseLocally(id: RawCoID, done?: () => void): void {
     this.inMemoryCoValues.delete(id);
     this.knownStates.deleteKnownState(id);
-    this.dbClient.eraseCoValueEntirely(id).then(() => done?.());
+    this.dbClient
+      .eraseCoValueEntirely(id)
+      .catch((err) => {
+        // Said and done, as in `trackCoValuesSyncState`: `LocalNode.eraseLocally` waits for `done`
+        logger.warn("Failed to erase a CoValue from storage", { id, err });
+      })
+      .then(() => done?.());
   }
 
   stopTrackingSyncState(id: RawCoID): void {
