@@ -465,9 +465,11 @@ export class SyncManager {
           coValue.stopSyncingKnownStateMessage(peer.getKnownState(id)),
         );
       } else {
+        // (DFP) What this node has, as in `PeerState.sendLoadRequest`: a peer's promise counted
+        // here is merged into what the asker believes this node holds, and it never sends the rest.
         this.trySendToPeer(peer, {
           action: "known",
-          ...coValue.knownStateWithStreaming(),
+          ...coValue.knownStateWithStorage(),
         });
       }
     }
@@ -1057,20 +1059,21 @@ export class SyncManager {
 
   /**
    * (DFP) A peer that announced more of a CoValue than it sent (`expectContentUntil`) and then went
-   * away leaves that promise in the core, and the core announces it as had: in every `load` and
-   * `known`, `knownStateWithStreaming()`. When the peer comes back it reads that as paid and never
-   * sends the rest. Only a restart of this node used to clear it.
+   * away leaves that promise in the core: it stays streaming, so whatever waits for the whole of it
+   * (`waitForFullStreaming`) waits for ever, and it passes the promise on as its own in the content
+   * it forwards. Only a restart of this node used to clear it. `load` and `known` no longer carry
+   * it: they say what this node has (`knownStateWithStorage()`, see `PeerState.sendLoadRequest`).
    *
    * The promise lives in the Rust core, which has no way to drop it; leaving memory does, because
    * the shell keeps what is really there (`internalUnmountCoValue`). So: wait for what arrived to be
    * on disk (a read off disk before the write lands would miss it), and unmount.
    *
-   * The peer still believes the promise: a plain `known` is merged into what it thinks we have, so
-   * it can only raise it. A correction replaces it, as `correctPeersAfterFailedRead` does when it is
-   * storage that will not deliver. A new connection's reconciliation already announces what is out
-   * of memory as it is; the correction is for a peer that came back while this waited for the disk,
-   * whose reconciliation went out with the promise. Not a `load`: one already in flight for the id
-   * swallows it (`OutgoingLoadQueue.enqueue`).
+   * The correction below was for a peer that came back while this waited for the disk, whose
+   * reconciliation went out with the promise when `load` carried it. Since it does not, the tests of
+   * a half-delivered block in `sync.pendingContent.test.ts` pass without the correction (checked on
+   * 2026-12-21). A correction replaces what the peer believes, as `correctPeersAfterFailedRead`
+   * does; a plain `known` is merged into it and can only raise it. Not a `load`: one already in
+   * flight for the id swallows it (`OutgoingLoadQueue.enqueue`).
    *
    * A core with listeners does not leave memory, and keeps its promise: its listeners are woken
    * instead, so the one holding it can let it go (`CoValueCore.hasUnpaidPromise`).

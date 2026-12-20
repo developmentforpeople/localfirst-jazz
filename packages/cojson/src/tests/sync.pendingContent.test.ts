@@ -511,8 +511,9 @@ describe("a CoValue owed to a slow peer leaves memory once on disk (DFP)", () =>
   describe("a block left half delivered when the sender goes away", () => {
     /**
      * B ends up with six whole blocks and the first piece of the seventh, which carries the promise
-     * of the rest (`expectContentUntil`). Until the sender's connection ended, B announced that
-     * promise as had, and the sender never sent the rest.
+     * of the rest (`expectContentUntil`). The promise stays in B's core after the sender goes;
+     * until 2026-12-21 B also announced it as had in its `load` and `known`, and the sender, back,
+     * never sent the rest.
      */
     async function cutHalfwayThroughABlock() {
       const filename = getDbPath();
@@ -602,7 +603,7 @@ describe("a CoValue owed to a slow peer leaves memory once on disk (DFP)", () =>
       const A = ctxA.node;
       const B = ctxB.node;
 
-      // The sender keeps what B told it before the drop, the promise counted as had.
+      // The sender keeps what B told it before the drop.
       B.syncManager.peers["A"]!.gracefulShutdown();
       A.syncManager.peers["B"]!.gracefulShutdown();
       const second = pullLink({});
@@ -727,5 +728,54 @@ describe("a CoValue owed to a slow peer leaves memory once on disk (DFP)", () =>
     ).toBe(true);
     const order = second.sentContent().map((s) => s.id);
     expect(order.indexOf(other.id)).toBeLessThan(order.indexOf(blocks[0]));
+  });
+});
+
+/**
+ * (DFP) Both ends stay connected, a block is halfway across, and one of them sweeps the other
+ * (`startPeerReconciliation`). That is what DFP's `jazz-trystero` runs when it promotes a peer to
+ * archive, and on a device that has just signed in it lands a few milliseconds after the join, in
+ * the middle of the delivery.
+ *
+ * The receiver's core counts the sender's promise (`expectContentUntil`) in
+ * `knownStateWithStreaming()`. Sent as what it has, in a `load` (which the sender stores as is) or
+ * in the `known` that answers one, the sender took the rest as delivered: it sent nothing more, and
+ * its sync state said «synced» with the block half there.
+ */
+describe("a sweep while a block is arriving (DFP)", () => {
+  async function blockHalfway() {
+    const { A, B, link, group } = await setup({ paused: true });
+    link.step(1);
+    expect(await waitUntil(() => hasAll(A, B, group.id))).toBe(true);
+
+    const block = await writeBlock(A, group, 0);
+    // The first piece only: it carries the promise of the rest.
+    link.step(1);
+    expect(
+      await waitUntil(
+        () => link.isIdle() && B.getCoValue(block.id).isStreaming(),
+      ),
+    ).toBe(true);
+    expect(hasAll(A, B, block.id)).toBe(false);
+
+    return { A, B, link, id: block.id };
+  }
+
+  test("the receiver sweeps the sender: its load says what it has, and the rest arrives", async () => {
+    const { A, B, link, id } = await blockHalfway();
+
+    B.syncManager.startPeerReconciliation(B.syncManager.peers["A"]!);
+    link.resume();
+
+    expect(await waitUntil(() => hasAll(A, B, id), 3_000)).toBe(true);
+  });
+
+  test("the sender sweeps the receiver: the known that answers says what it has, and the rest arrives", async () => {
+    const { A, B, link, id } = await blockHalfway();
+
+    A.syncManager.startPeerReconciliation(A.syncManager.peers["B"]!);
+    link.resume();
+
+    expect(await waitUntil(() => hasAll(A, B, id), 3_000)).toBe(true);
   });
 });
