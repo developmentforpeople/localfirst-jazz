@@ -1061,19 +1061,15 @@ export class SyncManager {
    * (DFP) A peer that announced more of a CoValue than it sent (`expectContentUntil`) and then went
    * away leaves that promise in the core: it stays streaming, so whatever waits for the whole of it
    * (`waitForFullStreaming`) waits for ever, and it passes the promise on as its own in the content
-   * it forwards. Only a restart of this node used to clear it. `load` and `known` no longer carry
-   * it: they say what this node has (`knownStateWithStorage()`, see `PeerState.sendLoadRequest`).
+   * it forwards. Only a restart of this node used to clear it.
    *
    * The promise lives in the Rust core, which has no way to drop it; leaving memory does, because
    * the shell keeps what is really there (`internalUnmountCoValue`). So: wait for what arrived to be
    * on disk (a read off disk before the write lands would miss it), and unmount.
    *
-   * The correction below was for a peer that came back while this waited for the disk, whose
-   * reconciliation went out with the promise when `load` carried it. Since it does not, the tests of
-   * a half-delivered block in `sync.pendingContent.test.ts` pass without the correction (checked on
-   * 2026-12-21). A correction replaces what the peer believes, as `correctPeersAfterFailedRead`
-   * does; a plain `known` is merged into it and can only raise it. Not a `load`: one already in
-   * flight for the id swallows it (`OutgoingLoadQueue.enqueue`).
+   * The peer needs no correction when it comes back: `load` and `known` do not count the promise as
+   * had (`knownStateWithStorage()`, see `PeerState.sendLoadRequest`), so its reconciliation hears
+   * what this node really has, and it sends the rest.
    *
    * A core with listeners does not leave memory, and keeps its promise: its listeners are woken
    * instead, so the one holding it can let it go (`CoValueCore.hasUnpaidPromise`).
@@ -1087,17 +1083,6 @@ export class SyncManager {
       if (!this.isUnpaidPromise(id)) continue;
       if (!this.local.internalUnmountCoValue(id)) {
         this.local.getCoValue(id).notifyListeners();
-        continue;
-      }
-
-      const current = this.peers[closed.id];
-      if (current && current !== closed && !current.closed) {
-        this.trySendToPeer(current, {
-          action: "known",
-          isCorrection: true,
-          ...this.local.getCoValue(id).knownState(),
-        });
-        current.trackToldKnownState(id);
       }
     }
   }
