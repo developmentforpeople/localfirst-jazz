@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, test, vi } from "vitest";
 import {
   cojsonInternals,
   LocalNode,
+  RawCoID,
   RawCoMap,
   SessionID,
   StorageReconciliationAcquireResult,
@@ -13,6 +14,7 @@ import {
   waitFor,
 } from "./testUtils";
 import {
+  setStorageReconciliationAccountSelect,
   setStorageReconciliationBatchSize,
   setStorageReconciliationInterval,
   setStorageReconciliationLockTTL,
@@ -34,6 +36,7 @@ beforeEach(async () => {
   setStorageReconciliationBatchSize(originalBatchSize);
   setStorageReconciliationLockTTL(originalLockTTL);
   setStorageReconciliationInterval(originalInterval);
+  setStorageReconciliationAccountSelect(undefined);
 });
 
 describe("full storage reconciliation", () => {
@@ -798,6 +801,110 @@ describe("full storage reconciliation", () => {
       if (acquireResult.acquired) {
         expect(acquireResult.lastProcessedOffset).toBe(0);
       }
+    });
+
+    // (DFP)
+    describe("narrowed to the account of the node", () => {
+      /**
+       * Two accounts with two CoValues each on one storage, none of them recorded as unsynced, and
+       * the ids each run asked the select about.
+       */
+      async function setupSharedDisk() {
+        const beto = setupTestNode({ enableFullStorageReconciliation: true });
+        const { storage } = beto.addStorage();
+        const ana = setupTestNode({ enableFullStorageReconciliation: true });
+        ana.addStorage({ storage });
+
+        const owners = new Map<RawCoID, string>();
+        const make = async ({ node }: typeof beto) => {
+          const group = node.createGroup();
+          const map = group.createMap();
+          map.set("hello", "world", "trusting");
+          await map.core.waitForSync();
+          for (const id of [group.id, map.id]) {
+            storage.stopTrackingSyncState(id);
+            owners.set(id, node.getCurrentAccountOrAgentID());
+          }
+          return [group.id, map.id];
+        };
+        const ids = { beto: await make(beto), ana: await make(ana) };
+
+        const asked: RawCoID[][] = [];
+        setStorageReconciliationAccountSelect((selectStorage, account) => {
+          expect(selectStorage).toBe(storage);
+          const run: RawCoID[] = [];
+          asked.push(run);
+          return async (batch) => {
+            run.push(...batch);
+            return batch.filter((id) => owners.get(id) === account);
+          };
+        });
+
+        /** The page of `who` opened again: a new session, and nothing in memory. */
+        const reopen = (who: typeof beto) => {
+          const page = who.spawnNewSession();
+          page.addStorage({ storage });
+          return page;
+        };
+        const onServer = (list: RawCoID[]) =>
+          list.map((id) => jazzCloud.node.hasCoValue(id));
+
+        return { beto, ana, ids, asked, reopen, onServer };
+      }
+
+      test("offers only what is of the account, and each account has its own turn", async () => {
+        const { beto, ana, ids, asked, reopen, onServer } =
+          await setupSharedDisk();
+
+        reopen(beto).connectToSyncServer({ persistent: true });
+        await waitFor(() => onServer(ids.beto).every(Boolean));
+        expect(asked).toEqual([[...ids.beto, ...ids.ana]]);
+        expect(onServer(ids.ana)).toEqual([false, false]);
+
+        // Beto's run did not use up Ana's.
+        reopen(ana).connectToSyncServer({ persistent: true });
+        await waitFor(() => onServer(ids.ana).every(Boolean));
+
+        // And Beto has had his: not again until the interval passes, and then from the start.
+        reopen(beto).connectToSyncServer({ persistent: true });
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect(asked.length).toBe(2);
+        setStorageReconciliationInterval(0);
+        reopen(beto).connectToSyncServer({ persistent: true });
+        await waitFor(() => asked.length === 3);
+        expect(asked[2]).toEqual(asked[0]);
+      });
+
+      test("an interrupted run goes on from where that account was, and not another", async () => {
+        setStorageReconciliationBatchSize(1);
+        setStorageReconciliationLockTTL(100);
+        const { beto, ana, ids, asked, reopen } = await setupSharedDisk();
+
+        const page = reopen(beto);
+        const syncManager = page.node.syncManager;
+        const handleReconcileAck =
+          syncManager.handleReconcileAck.bind(syncManager);
+        // The first batch is acked, and the page dies.
+        await new Promise<void>((resolve) => {
+          syncManager.handleReconcileAck = (msg, peer) => {
+            syncManager.handleReconcileAck = () => {};
+            handleReconcileAck(msg, peer);
+            resolve();
+          };
+          page.connectToSyncServer({ persistent: true });
+        });
+        await page.node.gracefulShutdown();
+        await new Promise((resolve) => setTimeout(resolve, 200));
+
+        const all = [...ids.beto, ...ids.ana];
+        reopen(ana).connectToSyncServer({ persistent: true });
+        await waitFor(() => asked[1]?.length === all.length);
+        expect(asked[1]).toEqual(all);
+
+        reopen(beto).connectToSyncServer({ persistent: true });
+        await waitFor(() => asked[2]?.length === all.length - 1);
+        expect(asked[2]).toEqual(all.slice(1));
+      });
     });
   });
 });

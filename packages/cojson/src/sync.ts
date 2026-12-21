@@ -654,24 +654,44 @@ export class SyncManager {
 
   private maybeStartStorageReconciliationForPeer(peer: PeerState): void {
     if (!this.fullStorageReconciliationEnabled) return;
-    if (!this.local.storage) return;
+    const storage = this.local.storage;
+    if (!storage) return;
 
     const sessionId = this.local.currentSessionID;
-    this.local.storage.tryAcquireStorageReconciliationLock(
-      sessionId,
-      peer.id,
-      (result) => {
-        if (!result.acquired) return;
+    const turnId = this.storageReconciliationTurnId(peer.id);
+    storage.tryAcquireStorageReconciliationLock(sessionId, turnId, (result) => {
+      if (!result.acquired) return;
 
-        const lastProcessedOffset = result.lastProcessedOffset;
-        this.startStorageReconciliation(peer, lastProcessedOffset, () => {
+      const lastProcessedOffset = result.lastProcessedOffset;
+      this.startStorageReconciliation(
+        peer,
+        lastProcessedOffset,
+        () => {
           this.local.storage?.releaseStorageReconciliationLock(
             sessionId,
-            peer.id,
+            turnId,
           );
-        });
-      },
-    );
+        },
+        {
+          select: STORAGE_RECONCILIATION_CONFIG.ACCOUNT_SELECT?.(
+            storage,
+            this.local.getCurrentAccountOrAgentID(),
+          ),
+        },
+      );
+    });
+  }
+
+  /**
+   * (DFP) What the storage's reconciliation lock is taken for: the peer, and the account too when
+   * the run is narrowed to it (`setStorageReconciliationAccountSelect`). With the peer alone, the
+   * first account to connect would use up the turn of every other one in that storage: what they
+   * have there would wait for the whole interval, with nothing saying so.
+   */
+  private storageReconciliationTurnId(peerId: PeerID): PeerID {
+    return STORAGE_RECONCILIATION_CONFIG.ACCOUNT_SELECT
+      ? `${peerId}#${this.local.getCurrentAccountOrAgentID()}`
+      : peerId;
   }
 
   async resumeUnsyncedCoValues(): Promise<void> {
@@ -788,6 +808,7 @@ export class SyncManager {
       });
 
       // Try to run full storage reconciliation for this peer (scheduled per peer, every 30 days)
+      // (DFP) Per peer and account when it is narrowed to the account
       this.maybeStartStorageReconciliationForPeer(peer);
     }
 
@@ -1451,7 +1472,7 @@ export class SyncManager {
     if (nextOffset !== undefined) {
       this.local.storage?.renewStorageReconciliationLock(
         this.local.currentSessionID,
-        peer.id,
+        this.storageReconciliationTurnId(peer.id),
         nextOffset,
       );
     }
