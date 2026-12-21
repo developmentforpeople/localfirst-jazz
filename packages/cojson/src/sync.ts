@@ -498,11 +498,22 @@ export class SyncManager {
    * @param peer - The server peer to reconcile with.
    * @param initialOffset - Offset to start from (for resuming after interrupt). Default 0.
    * @param onComplete - Called when reconciliation is fully complete (all batches sent and acked).
+   * @param options.onProgress - (DFP) Called after each batch is acked, with how many CoValues of
+   *   the store are behind it. `completed` can end above `total`: see "Storage reconciliation complete".
+   * @param options.signal - (DFP) Once aborted, no further batch is sent and `onComplete` is never
+   *   called. What the server asked for from the batch in flight is still answered.
    */
   startStorageReconciliation(
     peer: PeerState,
     initialOffset?: number,
     onComplete?: () => void,
+    {
+      onProgress,
+      signal,
+    }: {
+      onProgress?: (completed: number, total: number) => void;
+      signal?: AbortSignal;
+    } = {},
   ): void {
     if (!this.local.storage) return;
     if (!isPersistentServerPeer(peer)) return;
@@ -534,6 +545,8 @@ export class SyncManager {
       };
 
       const triggerNextBatch = (lastBatchLength: number, offset: number) => {
+        onProgress?.(offset + lastBatchLength, totalCoValueCount);
+
         // This value becomes false when the last covalueid batch picked from the storage
         // is smaller than the batch size.
         if (lastBatchLength === batchSize) {
@@ -557,8 +570,12 @@ export class SyncManager {
       };
 
       const processStorageBatch = (offset: number) => {
+        // (DFP) Before reading, because whoever aborts may be about to close the storage, and
+        // again before sending, because reading a batch takes a while.
+        if (signal?.aborted) return;
         storage.getCoValueIDs(batchSize, offset, (batch) => {
           this.buildStorageReconciliationEntries(batch, (entries) => {
+            if (signal?.aborted) return;
             if (entries.length === 0) {
               triggerNextBatch(batch.length, offset);
               return;
