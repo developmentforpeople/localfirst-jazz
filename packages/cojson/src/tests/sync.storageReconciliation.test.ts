@@ -378,7 +378,7 @@ describe("full storage reconciliation", () => {
   });
 
   // (DFP)
-  describe("reporting and stopping a run", () => {
+  describe("reporting, stopping and narrowing a run", () => {
     /** A client with five CoValues on disk and none in memory, two per batch. */
     async function setupDormantStore() {
       setStorageReconciliationBatchSize(2);
@@ -401,7 +401,11 @@ describe("full storage reconciliation", () => {
       const serverPeer = Object.values(
         anotherClient.node.syncManager.peers,
       ).find((p) => p.role === "server" && p.persistent)!;
-      return { syncManager: anotherClient.node.syncManager, serverPeer };
+      return {
+        syncManager: anotherClient.node.syncManager,
+        serverPeer,
+        ids: [group.id, ...maps.map((map) => map.id)],
+      };
     }
 
     test("onProgress says how far each acked batch got, out of the whole store", async () => {
@@ -446,6 +450,35 @@ describe("full storage reconciliation", () => {
         "server -> client | RECONCILE_ACK",
       ]);
       expect(onComplete).not.toHaveBeenCalled();
+    });
+
+    test("select offers only what it answers, and the run still walks the whole store", async () => {
+      const { syncManager, serverPeer, ids } = await setupDormantStore();
+      const wanted = new Set<string>([ids[1]!, ids[4]!]);
+      const asked: string[] = [];
+      const offered: string[] = [];
+      const progress: number[] = [];
+      const send = vi.spyOn(syncManager, "trySendToPeer");
+
+      await new Promise<void>((resolve) =>
+        syncManager.startStorageReconciliation(serverPeer, 0, resolve, {
+          select: async (batch) => {
+            asked.push(...batch);
+            return batch.filter((id) => wanted.has(id));
+          },
+          onProgress: (completed) => progress.push(completed),
+        }),
+      );
+      for (const [, msg] of send.mock.calls) {
+        if (msg.action === "reconcile") {
+          offered.push(...msg.values.map(([id]) => id));
+        }
+      }
+
+      expect(asked).toEqual(ids);
+      expect(offered).toEqual([ids[1], ids[4]]);
+      // The batch in the middle offered nothing, and did not end the run.
+      expect(progress).toEqual([2, 4, 5]);
     });
   });
 

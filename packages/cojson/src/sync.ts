@@ -502,6 +502,8 @@ export class SyncManager {
    *   the store are behind it. `completed` can end above `total`: see "Storage reconciliation complete".
    * @param options.signal - (DFP) Once aborted, no further batch is sent and `onComplete` is never
    *   called. What the server asked for from the batch in flight is still answered.
+   * @param options.select - (DFP) Of each batch of ids read from the store, the ones to offer: the
+   *   server hears nothing of the rest. It must not reject: the run would wait for it for ever.
    */
   startStorageReconciliation(
     peer: PeerState,
@@ -510,9 +512,11 @@ export class SyncManager {
     {
       onProgress,
       signal,
+      select,
     }: {
       onProgress?: (completed: number, total: number) => void;
       signal?: AbortSignal;
+      select?: (ids: RawCoID[]) => Promise<RawCoID[]>;
     } = {},
   ): void {
     if (!this.local.storage) return;
@@ -574,20 +578,30 @@ export class SyncManager {
         // again before sending, because reading a batch takes a while.
         if (signal?.aborted) return;
         storage.getCoValueIDs(batchSize, offset, (batch) => {
-          this.buildStorageReconciliationEntries(batch, (entries) => {
-            if (signal?.aborted) return;
-            if (entries.length === 0) {
-              triggerNextBatch(batch.length, offset);
-              return;
-            }
+          // The offsets go by `batch`, what was read, whatever of it is offered.
+          const offer = (offered: { id: RawCoID }[]) =>
+            this.buildStorageReconciliationEntries(offered, (entries) => {
+              if (signal?.aborted) return;
+              if (entries.length === 0) {
+                triggerNextBatch(batch.length, offset);
+                return;
+              }
 
-            const batchId = base58.encode(this.local.crypto.randomBytes(12));
-            sendReconcileMessage(batchId, entries, offset);
+              const batchId = base58.encode(this.local.crypto.randomBytes(12));
+              sendReconcileMessage(batchId, entries, offset);
 
-            this.reconciliationAckTracker.waitForAck(batchId, peer, () => {
-              triggerNextBatch(batch.length, offset);
+              this.reconciliationAckTracker.waitForAck(batchId, peer, () => {
+                triggerNextBatch(batch.length, offset);
+              });
             });
-          });
+
+          if (!select) {
+            offer(batch);
+            return;
+          }
+          select(batch.map(({ id }) => id)).then((ids) =>
+            offer(ids.map((id) => ({ id }))),
+          );
         });
       };
 
