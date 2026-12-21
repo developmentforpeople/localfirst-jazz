@@ -8,6 +8,7 @@ import { UnsyncedCoValuesTracker } from "./UnsyncedCoValuesTracker.js";
 import {
   STORAGE_RECONCILIATION_CONFIG,
   SYNC_SCHEDULER_CONFIG,
+  UNSYNCED_RESUMPTION_CONFIG,
 } from "./config.js";
 import {
   getContenDebugInfo,
@@ -706,9 +707,16 @@ export class SyncManager {
 
     await new Promise<void>((resolve, reject) => {
       // Load all persisted unsynced CoValues from storage
-      this.local.storage?.getUnsyncedCoValueIDs((unsyncedCoValueIDs) => {
-        const coValuesToLoad = unsyncedCoValueIDs.filter(
-          (coValueId) => !this.local.hasCoValue(coValueId),
+      this.local.storage?.getUnsyncedCoValueIDs(async (unsyncedCoValueIDs) => {
+        // (DFP) What is in memory is left out only when this node follows it already. What was
+        // recorded before this page and mounted before the peer came, as an account always is, had
+        // nobody to take its record off: it stayed there for good, already sent.
+        const coValuesToLoad = await this.unsyncedOfAccount(
+          unsyncedCoValueIDs.filter(
+            (coValueId) =>
+              !this.local.hasCoValue(coValueId) ||
+              !this.unsyncedTracker.has(coValueId),
+          ),
         );
         if (coValuesToLoad.length === 0) {
           resolve();
@@ -794,6 +802,40 @@ export class SyncManager {
         processBatch().catch(reject);
       });
     });
+  }
+
+  /**
+   * (DFP) Unsynced CoValues recorded by another account of this storage. Asked about once: it could
+   * only change by this account writing in one, and then this node follows it from memory.
+   */
+  private unsyncedOfOthers = new Set<RawCoID>();
+
+  /**
+   * (DFP) Of what the storage has recorded as unsynced, what is this account's to send: everything,
+   * unless there is a rule for it (`setUnsyncedResumptionAccountSelect`).
+   */
+  private async unsyncedOfAccount(ids: RawCoID[]): Promise<RawCoID[]> {
+    const storage = this.local.storage;
+    const select =
+      storage &&
+      UNSYNCED_RESUMPTION_CONFIG.ACCOUNT_SELECT?.(
+        storage,
+        this.local.getCurrentAccountOrAgentID(),
+      );
+    if (!select) return ids;
+
+    const batchSize = STORAGE_RECONCILIATION_CONFIG.BATCH_SIZE;
+    const asked = ids.filter((id) => !this.unsyncedOfOthers.has(id));
+    const own: RawCoID[] = [];
+    for (let i = 0; i < asked.length; i += batchSize) {
+      const batch = asked.slice(i, i + batchSize);
+      const selected = new Set(await select(batch));
+      for (const id of batch) {
+        if (selected.has(id)) own.push(id);
+        else this.unsyncedOfOthers.add(id);
+      }
+    }
+    return own;
   }
 
   /**
