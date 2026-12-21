@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 import {
   cojsonInternals,
   LocalNode,
@@ -375,6 +375,78 @@ describe("full storage reconciliation", () => {
 
     // onComplete should NOT have been called (we aborted, did not complete)
     expect(reconciliationFinished).toBe(false);
+  });
+
+  // (DFP)
+  describe("reporting and stopping a run", () => {
+    /** A client with five CoValues on disk and none in memory, two per batch. */
+    async function setupDormantStore() {
+      setStorageReconciliationBatchSize(2);
+      const client = setupTestNode();
+      const { storage } = client.addStorage();
+      const group = client.node.createGroup();
+      const maps = [0, 1, 2, 3].map((i) => {
+        const map = group.createMap();
+        map.set("i", i, "trusting");
+        return map;
+      });
+      await Promise.all(maps.map((map) => map.core.waitForSync()));
+
+      const anotherClient = setupTestNode();
+      anotherClient.addStorage({ storage });
+      anotherClient.connectToSyncServer({
+        persistent: true,
+        skipReconciliation: true,
+      });
+      const serverPeer = Object.values(
+        anotherClient.node.syncManager.peers,
+      ).find((p) => p.role === "server" && p.persistent)!;
+      return { syncManager: anotherClient.node.syncManager, serverPeer };
+    }
+
+    test("onProgress says how far each acked batch got, out of the whole store", async () => {
+      const { syncManager, serverPeer } = await setupDormantStore();
+      const progress: [number, number][] = [];
+
+      await new Promise<void>((resolve) =>
+        syncManager.startStorageReconciliation(serverPeer, 0, resolve, {
+          onProgress: (completed, total) => progress.push([completed, total]),
+        }),
+      );
+
+      expect(progress).toEqual([
+        [2, 5],
+        [4, 5],
+        [5, 5],
+      ]);
+    });
+
+    test("an aborted signal sends no further batch and never completes", async () => {
+      const { syncManager, serverPeer } = await setupDormantStore();
+      const controller = new AbortController();
+      const onComplete = vi.fn();
+      const progress: number[] = [];
+      SyncMessagesLog.clear();
+
+      syncManager.startStorageReconciliation(serverPeer, 0, onComplete, {
+        signal: controller.signal,
+        onProgress: (completed) => {
+          progress.push(completed);
+          controller.abort();
+        },
+      });
+      await waitFor(() => progress.length > 0);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      expect(progress).toEqual([2]);
+      expect(
+        SyncMessagesLog.getMessages({}).filter((m) => m.includes("RECONCILE")),
+      ).toEqual([
+        "client -> server | RECONCILE",
+        "server -> client | RECONCILE_ACK",
+      ]);
+      expect(onComplete).not.toHaveBeenCalled();
+    });
   });
 
   describe("scheduling", () => {

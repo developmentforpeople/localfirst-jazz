@@ -206,6 +206,51 @@ describe("StorageApiAsync", () => {
       const groupOnNode = await loadCoValueOrFail(client.node, group.id);
       expect(groupOnNode.get("everyone")).toEqual("reader");
     });
+
+    test("(DFP) stops a read by chunks once the coValue is unmounted, and still answers found", async () => {
+      const dbPath = getDbPath();
+      const fixtures = setupTestNode();
+      await fixtures.addAsyncStorage({
+        ourName: "test",
+        storageName: "test-storage",
+        filename: dbPath,
+      });
+
+      const map = fixtures.node.createGroup().createMap();
+      fillCoMapWithLargeData(map);
+      await map.core.waitForSync();
+
+      const client = setupTestNode();
+      const { storage } = await client.addAsyncStorage({
+        ourName: "test",
+        storageName: "test-storage",
+        filename: dbPath,
+      });
+      // Whether each chunk of `map` delivered is the first one, the one that announces the rest.
+      const chunksOfMap = async (unmountOnFirst: boolean) => {
+        const chunks: boolean[] = [];
+        const done = vi.fn();
+        await storage.load(
+          map.id,
+          (content) => {
+            if (content.id !== map.id) return;
+            chunks.push(content.expectContentUntil !== undefined);
+            // What the node does when it lets the coValue go with the rest still on its way.
+            if (unmountOnFirst) storage.onCoValueUnmounted(map.id);
+          },
+          done,
+        );
+        expect(done).toHaveBeenCalledWith(true);
+        storage.onCoValueUnmounted(map.id);
+        return chunks;
+      };
+
+      // Read whole, it comes in several chunks: there is a rest to stop.
+      expect((await chunksOfMap(false)).length).toBeGreaterThan(1);
+
+      // Each further chunk carries the header and would mount an empty core it does not fit.
+      expect(await chunksOfMap(true)).toEqual([true]);
+    });
   });
 
   describe("store", () => {
@@ -752,6 +797,61 @@ describe("StorageApiAsync", () => {
 
       const finalMap = await loadCoValueOrFail(client.node, mapOnNode2.id);
       expect(finalMap.core.knownState()).toEqual(knownState);
+    });
+  });
+
+  describe("a database that fails (DFP)", () => {
+    type Client = {
+      transaction: (run: (tx: unknown) => Promise<unknown>) => Promise<unknown>;
+      eraseCoValueEntirely: (id: RawCoID) => Promise<unknown>;
+    };
+
+    async function setup() {
+      const { storage } = await setupTestNode().addAsyncStorage();
+      const { dbClient } = storage as unknown as { dbClient: Client };
+      const map = setupTestNode().node.createGroup().createMap();
+      map.set("a", 1, "trusting");
+      return { storage, dbClient, map };
+    }
+
+    test("what a transaction wrote does not count as stored if it fails to commit", async () => {
+      const { storage, dbClient, map } = await setup();
+      const transaction = dbClient.transaction.bind(dbClient);
+      // Everything is written, and the failure comes afterwards, as with IndexedDB
+      const spy = vi.spyOn(dbClient, "transaction").mockImplementation((run) =>
+        transaction(async (tx) => {
+          await run(tx);
+          throw new Error("not committed");
+        }),
+      );
+      const content = getNewContentSince(map.core, emptyKnownState(map.id));
+      const correct = (known: CoValueKnownState) =>
+        map.core.newContentSince(known);
+      const done = vi.fn();
+
+      storage.store(content, correct, done);
+      await waitFor(() => expect(spy).toHaveBeenCalled());
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(done).not.toHaveBeenCalled();
+      expect(storage.getKnownState(map.id).sessions).toEqual({});
+
+      spy.mockRestore();
+      storage.store(content, correct, done);
+      await waitFor(() => expect(done).toHaveBeenCalledTimes(1));
+      expect(storage.getKnownState(map.id).sessions).toEqual(
+        map.core.knownState().sessions,
+      );
+    });
+
+    test("a local erase that fails still answers", async () => {
+      const { storage, dbClient, map } = await setup();
+      vi.spyOn(dbClient, "eraseCoValueEntirely").mockRejectedValue(
+        new Error("not erased"),
+      );
+      const done = vi.fn();
+
+      storage.eraseLocally(map.id, done);
+      await waitFor(() => expect(done).toHaveBeenCalledTimes(1));
     });
   });
 

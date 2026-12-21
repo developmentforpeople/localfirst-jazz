@@ -133,6 +133,8 @@ export class PeerPendingContent {
         if (this.first() !== id) continue;
       }
 
+      // The other way content leaves the node: `trySendToPeer` never sees this piece.
+      this.node.syncManager.openLocalStoreDurabilityWindow();
       this.peer.combineOptimisticWith(id, knownStateFromContent(piece));
       return piece;
     }

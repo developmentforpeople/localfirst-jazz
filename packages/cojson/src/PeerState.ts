@@ -82,9 +82,13 @@ export class PeerState {
     this.loadQueue.enqueue(
       coValue,
       () => {
+        // (DFP) What this node has: its core plus what its own storage announced. Not
+        // `knownStateWithStreaming()`, which also counts what a peer promised and has not sent
+        // yet: the receiver stores a `load` as is (`handleLoad`), took the rest as delivered and
+        // never sent it.
         this.pushOutgoingMessage({
           action: "load",
-          ...coValue.knownStateWithStreaming(),
+          ...coValue.knownStateWithStorage(),
         });
       },
       mode,

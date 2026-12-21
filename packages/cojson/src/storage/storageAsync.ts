@@ -193,7 +193,19 @@ export class StorageApiAsync implements StorageAPI {
       );
     }
 
-    for (const sessionRow of allCoValueSessions) {
+    /**
+     * (DFP) Whether `message` continues a read whose coValue left memory after its first chunk, as
+     * the node says with `onCoValueUnmounted`. Nobody holds what such a chunk continues, and it
+     * carries the header, so it would mount an empty core that it does not fit ("Invalid state
+     * assumed when handling new content from storage", once per chunk). The rest is not read. The
+     * first chunk always goes: it is what mounts the coValue, and whoever asked waits for it.
+     */
+    const continuesAReadThatLeftMemory = (message: NewContentMessage) =>
+      contentStreaming &&
+      !message.expectContentUntil &&
+      !this.inMemoryCoValues.has(coValueRow.id);
+
+    reading: for (const sessionRow of allCoValueSessions) {
       const signatures = signaturesBySession.get(sessionRow.sessionID) || [];
 
       let idx = 0;
@@ -213,6 +225,8 @@ export class StorageApiAsync implements StorageAPI {
           idx,
           signature.idx,
         );
+
+        if (continuesAReadThatLeftMemory(contentMessage)) break reading;
 
         collectNewTxs({
           newTxsInSession,
@@ -244,7 +258,10 @@ export class StorageApiAsync implements StorageAPI {
 
     // If there is no new content but steaming is not active, it's the case for a coValue with the header but no transactions
     // For streaming the push has already been done in the loop above
-    if (hasNewContent || !contentStreaming) {
+    if (
+      (hasNewContent || !contentStreaming) &&
+      !continuesAReadThatLeftMemory(contentMessage)
+    ) {
       await this.pushContentWithDependencies(
         coValueRow,
         contentMessage,
@@ -400,6 +417,8 @@ export class StorageApiAsync implements StorageAPI {
     let invalidAssumptions = false;
 
     for (const sessionID of Object.keys(msg.new) as SessionID[]) {
+      let storedLastIdx: number | undefined;
+
       await this.dbClient.transaction(async (tx) => {
         const sessionRow = await tx.getSingleCoValueSession(
           storedCoValueRowID,
@@ -424,16 +443,20 @@ export class StorageApiAsync implements StorageAPI {
         if (lastIdx < after) {
           invalidAssumptions = true;
         } else {
-          const newLastIdx = await this.putNewTxs(
+          storedLastIdx = await this.putNewTxs(
             tx,
             msg,
             sessionID,
             sessionRow,
             storedCoValueRowID,
           );
-          setSessionCounter(knownState.sessions, sessionID, newLastIdx);
         }
       });
+
+      // (DFP) Out of the transaction: until it commits, nothing of it is on disk
+      if (storedLastIdx !== undefined) {
+        setSessionCounter(knownState.sessions, sessionID, storedLastIdx);
+      }
     }
 
     this.inMemoryCoValues.add(id);
@@ -603,7 +626,13 @@ export class StorageApiAsync implements StorageAPI {
   eraseLocally(id: RawCoID, done?: () => void): void {
     this.inMemoryCoValues.delete(id);
     this.knownStates.deleteKnownState(id);
-    this.dbClient.eraseCoValueEntirely(id).then(() => done?.());
+    this.dbClient
+      .eraseCoValueEntirely(id)
+      .catch((err) => {
+        // Said and done, as in `trackCoValuesSyncState`: `LocalNode.eraseLocally` waits for `done`
+        logger.warn("Failed to erase a CoValue from storage", { id, err });
+      })
+      .then(() => done?.());
   }
 
   stopTrackingSyncState(id: RawCoID): void {

@@ -367,7 +367,11 @@ export class IDBClient implements DBClientInterfaceAsync {
       tx.commit(); // Tells the browser to not wait for another possible request and commit the transaction immediately
     } catch (error) {
       tx.rollback();
+      throw error;
     }
+
+    // (DFP) `StorageAPI.store` calls `done` when this returns, and `done` means that it is on disk
+    await tx.committed();
   }
 
   async trackCoValuesSyncState(

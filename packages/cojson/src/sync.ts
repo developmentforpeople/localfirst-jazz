@@ -465,9 +465,11 @@ export class SyncManager {
           coValue.stopSyncingKnownStateMessage(peer.getKnownState(id)),
         );
       } else {
+        // (DFP) What this node has, as in `PeerState.sendLoadRequest`: a peer's promise counted
+        // here is merged into what the asker believes this node holds, and it never sends the rest.
         this.trySendToPeer(peer, {
           action: "known",
-          ...coValue.knownStateWithStreaming(),
+          ...coValue.knownStateWithStorage(),
         });
       }
     }
@@ -496,11 +498,22 @@ export class SyncManager {
    * @param peer - The server peer to reconcile with.
    * @param initialOffset - Offset to start from (for resuming after interrupt). Default 0.
    * @param onComplete - Called when reconciliation is fully complete (all batches sent and acked).
+   * @param options.onProgress - (DFP) Called after each batch is acked, with how many CoValues of
+   *   the store are behind it. `completed` can end above `total`: see "Storage reconciliation complete".
+   * @param options.signal - (DFP) Once aborted, no further batch is sent and `onComplete` is never
+   *   called. What the server asked for from the batch in flight is still answered.
    */
   startStorageReconciliation(
     peer: PeerState,
     initialOffset?: number,
     onComplete?: () => void,
+    {
+      onProgress,
+      signal,
+    }: {
+      onProgress?: (completed: number, total: number) => void;
+      signal?: AbortSignal;
+    } = {},
   ): void {
     if (!this.local.storage) return;
     if (!isPersistentServerPeer(peer)) return;
@@ -532,6 +545,8 @@ export class SyncManager {
       };
 
       const triggerNextBatch = (lastBatchLength: number, offset: number) => {
+        onProgress?.(offset + lastBatchLength, totalCoValueCount);
+
         // This value becomes false when the last covalueid batch picked from the storage
         // is smaller than the batch size.
         if (lastBatchLength === batchSize) {
@@ -555,8 +570,12 @@ export class SyncManager {
       };
 
       const processStorageBatch = (offset: number) => {
+        // (DFP) Before reading, because whoever aborts may be about to close the storage, and
+        // again before sending, because reading a batch takes a while.
+        if (signal?.aborted) return;
         storage.getCoValueIDs(batchSize, offset, (batch) => {
           this.buildStorageReconciliationEntries(batch, (entries) => {
+            if (signal?.aborted) return;
             if (entries.length === 0) {
               triggerNextBatch(batch.length, offset);
               return;
@@ -1057,20 +1076,17 @@ export class SyncManager {
 
   /**
    * (DFP) A peer that announced more of a CoValue than it sent (`expectContentUntil`) and then went
-   * away leaves that promise in the core, and the core announces it as had: in every `load` and
-   * `known`, `knownStateWithStreaming()`. When the peer comes back it reads that as paid and never
-   * sends the rest. Only a restart of this node used to clear it.
+   * away leaves that promise in the core: it stays streaming, so whatever waits for the whole of it
+   * (`waitForFullStreaming`) waits for ever, and it passes the promise on as its own in the content
+   * it forwards. Only a restart of this node used to clear it.
    *
    * The promise lives in the Rust core, which has no way to drop it; leaving memory does, because
    * the shell keeps what is really there (`internalUnmountCoValue`). So: wait for what arrived to be
    * on disk (a read off disk before the write lands would miss it), and unmount.
    *
-   * The peer still believes the promise: a plain `known` is merged into what it thinks we have, so
-   * it can only raise it. A correction replaces it, as `correctPeersAfterFailedRead` does when it is
-   * storage that will not deliver. A new connection's reconciliation already announces what is out
-   * of memory as it is; the correction is for a peer that came back while this waited for the disk,
-   * whose reconciliation went out with the promise. Not a `load`: one already in flight for the id
-   * swallows it (`OutgoingLoadQueue.enqueue`).
+   * The peer needs no correction when it comes back: `load` and `known` do not count the promise as
+   * had (`knownStateWithStorage()`, see `PeerState.sendLoadRequest`), so its reconciliation hears
+   * what this node really has, and it sends the rest.
    *
    * A core with listeners does not leave memory, and keeps its promise: its listeners are woken
    * instead, so the one holding it can let it go (`CoValueCore.hasUnpaidPromise`).
@@ -1084,17 +1100,6 @@ export class SyncManager {
       if (!this.isUnpaidPromise(id)) continue;
       if (!this.local.internalUnmountCoValue(id)) {
         this.local.getCoValue(id).notifyListeners();
-        continue;
-      }
-
-      const current = this.peers[closed.id];
-      if (current && current !== closed && !current.closed) {
-        this.trySendToPeer(current, {
-          action: "known",
-          isCorrection: true,
-          ...this.local.getCoValue(id).knownState(),
-        });
-        current.trackToldKnownState(id);
       }
     }
   }
@@ -1126,7 +1131,8 @@ export class SyncManager {
     if (msg.action === "content") {
       // Content leaves the node from several paths (local-transaction sync,
       // reconnection reconciliation, corrections). This is the single choke
-      // point for all of them, so the durability window is opened here: if any
+      // point for all of them ((DFP) but what a transport pulls: see
+      // `PeerPendingContent.next`), so the durability window is opened here: if any
       // local store is still pending when content goes out, the session must
       // be marked unsafe to reuse until storage drains.
       this.openLocalStoreDurabilityWindow();
@@ -1904,17 +1910,36 @@ export class SyncManager {
     }
   }
 
+  /**
+   * (DFP) A transaction is in memory a microtask before `syncContent` hands it to storage and counts
+   * it, and a transport that pulls in between takes it along. So what still waits in `syncQueue` is
+   * pending too: its store is on its way, and the `done` of that store closes the window. Without
+   * storage nothing would close it, and there is nothing to fall behind.
+   */
+  private get hasPendingLocalStores() {
+    return (
+      this.pendingLocalStores > 0 ||
+      (this.local.storage !== undefined &&
+        this.syncQueue.hasUnsyncedTransactions)
+    );
+  }
+
   private handleLocalStoreDone = () => {
     this.pendingLocalStores--;
 
-    if (this.pendingLocalStores === 0 && this.localStoreDurabilityWindowOpen) {
+    if (!this.hasPendingLocalStores && this.localStoreDurabilityWindowOpen) {
       this.localStoreDurabilityWindowOpen = false;
       this.emitLocalStoreDurabilityChange(false);
     }
   };
 
-  private openLocalStoreDurabilityWindow() {
-    if (this.pendingLocalStores > 0 && !this.localStoreDurabilityWindowOpen) {
+  /**
+   * Called right before content leaves the node, with what it carries already taken from memory.
+   * (DFP) From two places: `trySendToPeer`, for what is pushed, and `PeerPendingContent.next`, for
+   * what a transport pulls.
+   */
+  openLocalStoreDurabilityWindow() {
+    if (this.hasPendingLocalStores && !this.localStoreDurabilityWindowOpen) {
       this.localStoreDurabilityWindowOpen = true;
       this.emitLocalStoreDurabilityChange(true);
     }
