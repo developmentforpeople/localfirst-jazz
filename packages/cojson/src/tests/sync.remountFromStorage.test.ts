@@ -87,9 +87,7 @@ const spyAcknowledgements = (peer: PeerState) => {
 /** A device that restarted with the first pieces on disk: nothing mounted, the rest on its way. */
 async function unmountWithPartOfTheContent(client: Client, id: RawCoID) {
   // A peer that is ahead blocks the unmount, and this gets to the same place.
-  vi.spyOn(client.node.syncManager, "isSyncedToServerPeers").mockReturnValue(
-    true,
-  );
+  vi.spyOn(client.node.syncManager, "canLeaveMemory").mockReturnValue(true);
   await unmount(client, id);
 }
 

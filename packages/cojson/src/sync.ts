@@ -30,8 +30,8 @@ import type { StorageStreamingQueue } from "./queue/StorageStreamingQueue.js";
 import { OngoingStorageReconciliationTracker } from "./OngoingStorageReconciliationTracker.js";
 import { StorageReconciliationServerAckTracker } from "./StorageReconciliationAckTracker.js";
 import {
-  areCurrentSessionsInSyncWith,
   CoValueKnownState,
+  isKnownStateSubsetOf,
   knownStateFrom,
   KnownStateSessions,
   peerHasAllContent,
@@ -2175,28 +2175,32 @@ export class SyncManager {
    * (DFP) Whether `id` can leave memory with nothing lost or held up. Used by
    * `LocalNode.internalUnmountCoValue`.
    *
-   * Upstream waits until every persistent server peer has it (`isSyncedToServerPeers`), so a slow
-   * peer kept a CoValue mounted for as long as it took to receive it. A peer that pulls its content
-   * (`pendingContent`) does not need it mounted: what it is owed is computed when its transport has
-   * room, off disk if need be. For those the condition is the disk — what is in memory is stored —
-   * because a piece read off disk before the write lands would miss it and drop the id as paid. A
-   * peer that is pushed to (no `pullContent`) still keeps it in memory until it has it.
+   * With a storage, the condition is the disk: what is in memory is stored. Whoever needs `id` next
+   * looks there first, and a write that has not landed gives an answer that nothing corrects later:
+   * no CoValue, and what depends on it waits in memory without being stored; or its header alone,
+   * and it is mounted empty. That holds whoever else has it, and a node with no persistent peer
+   * passes for one whose peers all do (`isSyncedToServerPeers`).
+   * A disk that is ahead is fine: whoever kept `id` from before it was last unmounted writes past
+   * the one in memory.
+   *
+   * Upstream also waits until every persistent server peer has it, so a slow peer kept a CoValue
+   * mounted for as long as it took to receive it. A peer that pulls its content (`pendingContent`)
+   * does not need it mounted: what it is owed is computed when its transport has room, off disk if
+   * need be. A peer that is pushed to (no `pullContent`) still keeps it in memory until it has it.
    */
   canLeaveMemory(id: RawCoID): boolean {
-    if (this.isSyncedToServerPeers(id)) return true;
-
-    const owed = this.getPersistentServerPeers(id).filter(
-      (peer) => !this.syncState.isSynced(peer, id),
+    const isOwedByPush = this.getPersistentServerPeers(id).some(
+      (peer) => !peer.pendingContent && !this.syncState.isSynced(peer, id),
     );
-    if (owed.some((peer) => !peer.pendingContent)) return false;
+    if (isOwedByPush) return false;
 
     const storage = this.local.storage;
-    if (!storage) return false;
+    if (!storage) return this.isSyncedToServerPeers(id);
     const inMemory = this.local.getCoValue(id).knownState();
     const stored = storage.getKnownState(id);
     return (
       (stored.header || !inMemory.header) &&
-      areCurrentSessionsInSyncWith(inMemory.sessions, stored.sessions)
+      isKnownStateSubsetOf(inMemory.sessions, stored.sessions)
     );
   }
 

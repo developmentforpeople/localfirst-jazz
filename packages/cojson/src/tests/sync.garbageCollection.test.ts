@@ -165,6 +165,9 @@ describe("sync after the garbage collector has run", () => {
     const map = group.createMap();
     map.set("hello", "updated", "trusting");
 
+    // (DFP) Nothing leaves memory before it is on disk
+    await client.node.syncManager.waitForStorageSync(map.id);
+
     // force the garbage collector to run before the transaction is synced
     client.node.garbageCollector?.collect();
     expect(client.node.getCoValue(map.id).isAvailable()).toBe(false);
@@ -191,9 +194,8 @@ describe("sync after the garbage collector has run", () => {
       [
         "client -> server | LOAD Map sessions: header/1",
         "client -> server | LOAD Group sessions: header/4",
-        "client -> storage | CONTENT Group header: true new: After: 0 New: 4",
-        "client -> server | CONTENT Group header: true new: After: 0 New: 4",
-        "client -> storage | CONTENT Map header: true new: After: 0 New: 1",
+        "client -> storage | LOAD Map sessions: empty",
+        "storage -> client | CONTENT Map header: true new: After: 0 New: 1",
         "client -> server | CONTENT Map header: true new: After: 0 New: 1",
         "server -> storage | GET_KNOWN_STATE Map",
         "storage -> server | GET_KNOWN_STATE_RESULT Map sessions: empty",
@@ -201,12 +203,17 @@ describe("sync after the garbage collector has run", () => {
         "server -> storage | GET_KNOWN_STATE Group",
         "storage -> server | GET_KNOWN_STATE_RESULT Group sessions: empty",
         "server -> client | KNOWN Group sessions: empty",
+        "server -> storage | LOAD Group sessions: empty",
+        "storage -> server | KNOWN Group sessions: empty",
+        "server -> client | LOAD Group sessions: empty",
+        "client -> server | CONTENT Group header: true new: After: 0 New: 4",
+        "client -> server | CONTENT Group header: true new: After: 0 New: 4",
         "server -> client | KNOWN Group sessions: header/4",
         "server -> storage | CONTENT Group header: true new: After: 0 New: 4",
         "server -> client | KNOWN Map sessions: header/1",
         "server -> storage | CONTENT Map header: true new: After: 0 New: 1",
-        "client -> storage | LOAD Map sessions: empty",
-        "storage -> client | CONTENT Map header: true new: After: 0 New: 1",
+        "server -> client | KNOWN Group sessions: header/4",
+        "server -> storage | CONTENT Group header: true new: ",
       ]
     `);
   });
