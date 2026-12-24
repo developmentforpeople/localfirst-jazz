@@ -7,10 +7,7 @@ import {
   createInviteLink as baseCreateInviteLink,
   consumeInviteLink,
 } from "jazz-tools";
-import { setupInspector } from "./utils/export-account-inspector.js";
 export { BrowserPasskeyAuth } from "./auth/PasskeyAuth.js";
-
-setupInspector();
 
 export * from "./createBrowserContext.js";
 export * from "./BrowserContextManager.js";
