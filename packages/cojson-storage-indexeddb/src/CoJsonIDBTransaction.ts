@@ -7,7 +7,7 @@ export type StoreName =
   | "unsyncedCoValues"
   | "storageReconciliationLocks";
 
-const DEFAULT_TX_STORES: StoreName[] = [
+export const DEFAULT_TX_STORES: StoreName[] = [
   "coValues",
   "sessions",
   "transactions",

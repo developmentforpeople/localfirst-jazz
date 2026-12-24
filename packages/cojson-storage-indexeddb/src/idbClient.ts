@@ -18,6 +18,7 @@ import type {
 import { cojsonInternals } from "cojson";
 import {
   CoJsonIDBTransaction,
+  DEFAULT_TX_STORES,
   putIndexedDbStore,
   queryIndexedDbStore,
   StoreName,
@@ -429,7 +430,12 @@ export class IDBClient implements DBClientInterfaceAsync {
 
   async eraseCoValueEntirely(coValueID: RawCoID): Promise<void> {
     const coValue = await this.getCoValue(coValueID);
-    await this.transaction((tx) => tx.eraseCoValueEntirely(coValueID, coValue));
+    await this.transaction(
+      (tx) => tx.eraseCoValueEntirely(coValueID, coValue),
+      // Asking for a store the transaction did not declare throws halfway: the header was gone by
+      // then, and the content stayed on disk with nothing pointing at it
+      [...DEFAULT_TX_STORES, "unsyncedCoValues"],
+    );
   }
 
   async getStoredHeaders(): Promise<

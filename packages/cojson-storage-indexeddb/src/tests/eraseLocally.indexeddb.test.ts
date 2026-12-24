@@ -33,6 +33,31 @@ const foundOnDisk = (storage: StorageAPI, id: RawCoID) =>
     ),
   );
 
+/**
+ * How many rows each store has. Counted, and not only looked up by id: a transaction nothing points
+ * at any more is never found again, and never leaves the disk either.
+ */
+async function rowsByStore() {
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open(dbName);
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  const rows: Record<string, number> = {};
+  for (const name of db.objectStoreNames) {
+    rows[name] = await new Promise<number>((resolve, reject) => {
+      const request = db
+        .transaction(name, "readonly")
+        .objectStore(name)
+        .count();
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+  }
+  db.close();
+  return rows;
+}
+
 test("eraseLocally leaves no row of the CoValue, and nothing marking it as deleted", async () => {
   const node = createTestNode();
   const storage = await getIndexedDBStorage();
@@ -67,4 +92,40 @@ test("eraseLocallyHangingFrom sweeps what hangs from the group, and keeps my own
   const onDisk = await storedIds(storage);
   expect([G.id, F.id, shared.id].some((id) => onDisk.has(id))).toBe(false);
   expect(onDisk.has(mine.id)).toBe(true);
+});
+
+test("eraseLocally takes the content off the disk too, and what was noted as unsent", async () => {
+  const node = createTestNode();
+  const storage = await getIndexedDBStorage();
+  node.setStorage(storage);
+  const group = node.createGroup();
+  await group.core.waitForSync();
+  const before = await rowsByStore();
+
+  // Long enough for signatures in between, which have a store of their own
+  const map = group.createMap();
+  for (let i = 0; i < 40; i++) {
+    map.set("text", `${i}${"x".repeat(60_000)}`, "trusting");
+  }
+  await map.core.waitForSync();
+  await new Promise<void>((resolve) =>
+    storage.trackCoValuesSyncState(
+      [{ id: map.id, peerId: "offline", synced: false }],
+      resolve,
+    ),
+  );
+  const stored = await rowsByStore();
+  for (const name of [
+    "coValues",
+    "sessions",
+    "transactions",
+    "signatureAfter",
+    "unsyncedCoValues",
+  ]) {
+    expect(stored[name], name).toBeGreaterThan(before[name]!);
+  }
+
+  await node.eraseLocally(map.id);
+
+  expect(await rowsByStore()).toEqual(before);
 });
