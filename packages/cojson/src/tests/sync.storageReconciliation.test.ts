@@ -428,6 +428,33 @@ describe("full storage reconciliation", () => {
       ]);
     });
 
+    test("offers each CoValue once, and counts it once, past the rows that were erased", async () => {
+      const { syncManager, serverPeer, ids } = await setupDormantStore();
+      for (const id of ids.splice(0, 2)) {
+        await syncManager.local.eraseLocally(id);
+      }
+      const offered: string[] = [];
+      const progress: [number, number][] = [];
+      const send = vi.spyOn(syncManager, "trySendToPeer");
+
+      await new Promise<void>((resolve) =>
+        syncManager.startStorageReconciliation(serverPeer, 0, resolve, {
+          onProgress: (completed, total) => progress.push([completed, total]),
+        }),
+      );
+      for (const [, msg] of send.mock.calls) {
+        if (msg.action === "reconcile") {
+          offered.push(...msg.values.map(([id]) => id));
+        }
+      }
+
+      expect(offered).toEqual(ids);
+      expect(progress).toEqual([
+        [2, 3],
+        [3, 3],
+      ]);
+    });
+
     test("an aborted signal sends no further batch and never completes", async () => {
       const { syncManager, serverPeer } = await setupDormantStore();
       const controller = new AbortController();

@@ -497,7 +497,7 @@ export class SyncManager {
    * so that client can send missing content.
    * Processes CoValues in batches of RECONCILIATION_BATCH_SIZE.
    * @param peer - The server peer to reconcile with.
-   * @param initialOffset - Offset to start from (for resuming after interrupt). Default 0.
+   * @param initialOffset - The `rowID` to start after (for resuming after interrupt). Default 0.
    * @param onComplete - Called when reconciliation is fully complete (all batches sent and acked).
    * @param options.onProgress - (DFP) Called after each batch is acked, with how many CoValues of
    *   the store are behind it. `completed` can end above `total`: see "Storage reconciliation complete".
@@ -532,15 +532,11 @@ export class SyncManager {
       const sendReconcileMessage = (
         batchId: string,
         entries: [RawCoID, string][],
-        offset: number,
+        nextOffset: number,
       ) => {
         if (entries.length === 0) return;
 
-        this.reconciliationAckTracker.trackBatch(
-          batchId,
-          peer.id,
-          offset + batchSize,
-        );
+        this.reconciliationAckTracker.trackBatch(batchId, peer.id, nextOffset);
 
         this.trySendToPeer(peer, {
           action: "reconcile",
@@ -549,50 +545,57 @@ export class SyncManager {
         });
       };
 
-      const triggerNextBatch = (lastBatchLength: number, offset: number) => {
-        onProgress?.(offset + lastBatchLength, totalCoValueCount);
+      const triggerNextBatch = (
+        lastBatchLength: number,
+        completed: number,
+        nextOffset: number,
+      ) => {
+        onProgress?.(completed, totalCoValueCount);
 
         // This value becomes false when the last covalueid batch picked from the storage
         // is smaller than the batch size.
         if (lastBatchLength === batchSize) {
           logger.info("Reconciled CoValues in storage", {
             peerId: peer.id,
-            completed: offset + batchSize,
+            completed,
             total: totalCoValueCount,
           });
-          processStorageBatch(offset + batchSize);
+          processStorageBatch(nextOffset, completed);
         } else {
           // Note: `completed` can be higher than `total` if CoValues were added
           // after the reconciliation started
           logger.info("Storage reconciliation complete", {
             peerId: peer.id,
             startOffset,
-            completed: offset + lastBatchLength,
+            completed,
             total: totalCoValueCount,
           });
           onComplete?.();
         }
       };
 
-      const processStorageBatch = (offset: number) => {
+      const processStorageBatch = (offset: number, alreadyRead: number) => {
         // (DFP) Before reading, because whoever aborts may be about to close the storage, and
         // again before sending, because reading a batch takes a while.
         if (signal?.aborted) return;
         storage.getCoValueIDs(batchSize, offset, (batch) => {
-          // The offsets go by `batch`, what was read, whatever of it is offered.
+          // Both go by `batch`, what was read, whatever of it is offered. (DFP) And apart from each
+          // other: with rows erased from the store, an offset is not a count of what is behind it.
+          const nextOffset = batch[batch.length - 1]?.rowID ?? offset;
+          const completed = alreadyRead + batch.length;
           const offer = (offered: { id: RawCoID }[]) =>
             this.buildStorageReconciliationEntries(offered, (entries) => {
               if (signal?.aborted) return;
               if (entries.length === 0) {
-                triggerNextBatch(batch.length, offset);
+                triggerNextBatch(batch.length, completed, nextOffset);
                 return;
               }
 
               const batchId = base58.encode(this.local.crypto.randomBytes(12));
-              sendReconcileMessage(batchId, entries, offset);
+              sendReconcileMessage(batchId, entries, nextOffset);
 
               this.reconciliationAckTracker.waitForAck(batchId, peer, () => {
-                triggerNextBatch(batch.length, offset);
+                triggerNextBatch(batch.length, completed, nextOffset);
               });
             });
 
@@ -611,7 +614,7 @@ export class SyncManager {
         startOffset,
         total: totalCoValueCount,
       });
-      processStorageBatch(startOffset);
+      processStorageBatch(startOffset, startOffset);
     });
   }
 

@@ -580,7 +580,7 @@ export class StorageApiAsync implements StorageAPI {
   getCoValueIDs(
     limit: number,
     offset: number,
-    callback: (batch: { id: RawCoID }[]) => void,
+    callback: (batch: { id: RawCoID; rowID: number }[]) => void,
   ): void {
     this.dbClient.getCoValueIDs(limit, offset).then(callback);
   }

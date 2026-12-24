@@ -81,7 +81,7 @@ export class StorageApiSync implements StorageAPI {
   getCoValueIDs(
     limit: number,
     offset: number,
-    callback: (batch: { id: RawCoID }[]) => void,
+    callback: (batch: { id: RawCoID; rowID: number }[]) => void,
   ): void {
     const batch = this.dbClient.getCoValueIDs(limit, offset);
     callback(batch);

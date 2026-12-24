@@ -438,9 +438,9 @@ export class SQLiteClientAsync implements DBClientInterfaceAsync {
   async getCoValueIDs(
     limit: number,
     offset: number,
-  ): Promise<{ id: RawCoID }[]> {
-    return this.db.query<{ id: RawCoID }>(
-      "SELECT id FROM coValues WHERE rowID > ? ORDER BY rowID LIMIT ?",
+  ): Promise<{ id: RawCoID; rowID: number }[]> {
+    return this.db.query<{ id: RawCoID; rowID: number }>(
+      "SELECT id, rowID FROM coValues WHERE rowID > ? ORDER BY rowID LIMIT ?",
       [offset, limit],
     );
   }
