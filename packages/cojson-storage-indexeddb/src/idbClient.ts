@@ -446,15 +446,16 @@ export class IDBClient implements DBClientInterfaceAsync {
   async getCoValueIDs(
     limit: number,
     offset: number,
-  ): Promise<{ id: RawCoID }[]> {
+  ): Promise<{ id: RawCoID; rowID: number }[]> {
     const rows = await queryIndexedDbStore<StoredCoValueRow[]>(
       this.db,
       "coValues",
       (store) =>
-        // Include upper bound but not lower bound (offset starts at 0)
-        store.getAll(IDBKeyRange.bound(offset, offset + limit, true, false)),
+        // Lower bound not included (offset starts at 0). (DFP) No upper bound: a range of keys
+        // comes back short, or empty, where rows were deleted, and short means the end.
+        store.getAll(IDBKeyRange.lowerBound(offset, true), limit),
     );
-    return rows.map((row) => ({ id: row.id }));
+    return rows.map((row) => ({ id: row.id, rowID: row.rowID }));
   }
 
   async getCoValueCount(): Promise<number> {

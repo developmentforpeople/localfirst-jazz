@@ -8,6 +8,7 @@ import { UnsyncedCoValuesTracker } from "./UnsyncedCoValuesTracker.js";
 import {
   STORAGE_RECONCILIATION_CONFIG,
   SYNC_SCHEDULER_CONFIG,
+  UNSYNCED_RESUMPTION_CONFIG,
 } from "./config.js";
 import {
   getContenDebugInfo,
@@ -29,8 +30,8 @@ import type { StorageStreamingQueue } from "./queue/StorageStreamingQueue.js";
 import { OngoingStorageReconciliationTracker } from "./OngoingStorageReconciliationTracker.js";
 import { StorageReconciliationServerAckTracker } from "./StorageReconciliationAckTracker.js";
 import {
-  areCurrentSessionsInSyncWith,
   CoValueKnownState,
+  isKnownStateSubsetOf,
   knownStateFrom,
   KnownStateSessions,
   peerHasAllContent,
@@ -496,12 +497,14 @@ export class SyncManager {
    * so that client can send missing content.
    * Processes CoValues in batches of RECONCILIATION_BATCH_SIZE.
    * @param peer - The server peer to reconcile with.
-   * @param initialOffset - Offset to start from (for resuming after interrupt). Default 0.
+   * @param initialOffset - The `rowID` to start after (for resuming after interrupt). Default 0.
    * @param onComplete - Called when reconciliation is fully complete (all batches sent and acked).
    * @param options.onProgress - (DFP) Called after each batch is acked, with how many CoValues of
    *   the store are behind it. `completed` can end above `total`: see "Storage reconciliation complete".
    * @param options.signal - (DFP) Once aborted, no further batch is sent and `onComplete` is never
    *   called. What the server asked for from the batch in flight is still answered.
+   * @param options.select - (DFP) Of each batch of ids read from the store, the ones to offer: the
+   *   server hears nothing of the rest. It must not reject: the run would wait for it for ever.
    */
   startStorageReconciliation(
     peer: PeerState,
@@ -510,9 +513,11 @@ export class SyncManager {
     {
       onProgress,
       signal,
+      select,
     }: {
       onProgress?: (completed: number, total: number) => void;
       signal?: AbortSignal;
+      select?: (ids: RawCoID[]) => Promise<RawCoID[]>;
     } = {},
   ): void {
     if (!this.local.storage) return;
@@ -527,15 +532,11 @@ export class SyncManager {
       const sendReconcileMessage = (
         batchId: string,
         entries: [RawCoID, string][],
-        offset: number,
+        nextOffset: number,
       ) => {
         if (entries.length === 0) return;
 
-        this.reconciliationAckTracker.trackBatch(
-          batchId,
-          peer.id,
-          offset + batchSize,
-        );
+        this.reconciliationAckTracker.trackBatch(batchId, peer.id, nextOffset);
 
         this.trySendToPeer(peer, {
           action: "reconcile",
@@ -544,50 +545,67 @@ export class SyncManager {
         });
       };
 
-      const triggerNextBatch = (lastBatchLength: number, offset: number) => {
-        onProgress?.(offset + lastBatchLength, totalCoValueCount);
+      const triggerNextBatch = (
+        lastBatchLength: number,
+        completed: number,
+        nextOffset: number,
+      ) => {
+        onProgress?.(completed, totalCoValueCount);
 
         // This value becomes false when the last covalueid batch picked from the storage
         // is smaller than the batch size.
         if (lastBatchLength === batchSize) {
           logger.info("Reconciled CoValues in storage", {
             peerId: peer.id,
-            completed: offset + batchSize,
+            completed,
             total: totalCoValueCount,
           });
-          processStorageBatch(offset + batchSize);
+          processStorageBatch(nextOffset, completed);
         } else {
           // Note: `completed` can be higher than `total` if CoValues were added
           // after the reconciliation started
           logger.info("Storage reconciliation complete", {
             peerId: peer.id,
             startOffset,
-            completed: offset + lastBatchLength,
+            completed,
             total: totalCoValueCount,
           });
           onComplete?.();
         }
       };
 
-      const processStorageBatch = (offset: number) => {
+      const processStorageBatch = (offset: number, alreadyRead: number) => {
         // (DFP) Before reading, because whoever aborts may be about to close the storage, and
         // again before sending, because reading a batch takes a while.
         if (signal?.aborted) return;
         storage.getCoValueIDs(batchSize, offset, (batch) => {
-          this.buildStorageReconciliationEntries(batch, (entries) => {
-            if (signal?.aborted) return;
-            if (entries.length === 0) {
-              triggerNextBatch(batch.length, offset);
-              return;
-            }
+          // Both go by `batch`, what was read, whatever of it is offered. (DFP) And apart from each
+          // other: with rows erased from the store, an offset is not a count of what is behind it.
+          const nextOffset = batch[batch.length - 1]?.rowID ?? offset;
+          const completed = alreadyRead + batch.length;
+          const offer = (offered: { id: RawCoID }[]) =>
+            this.buildStorageReconciliationEntries(offered, (entries) => {
+              if (signal?.aborted) return;
+              if (entries.length === 0) {
+                triggerNextBatch(batch.length, completed, nextOffset);
+                return;
+              }
 
-            const batchId = base58.encode(this.local.crypto.randomBytes(12));
-            sendReconcileMessage(batchId, entries, offset);
+              const batchId = base58.encode(this.local.crypto.randomBytes(12));
+              sendReconcileMessage(batchId, entries, nextOffset);
 
-            this.reconciliationAckTracker.waitForAck(batchId, peer, () => {
-              triggerNextBatch(batch.length, offset);
+              this.reconciliationAckTracker.waitForAck(batchId, peer, () => {
+                triggerNextBatch(batch.length, completed, nextOffset);
+              });
             });
-          });
+
+          if (!select) {
+            offer(batch);
+            return;
+          }
+          select(batch.map(({ id }) => id)).then((ids) =>
+            offer(ids.map((id) => ({ id }))),
+          );
         });
       };
 
@@ -596,7 +614,7 @@ export class SyncManager {
         startOffset,
         total: totalCoValueCount,
       });
-      processStorageBatch(startOffset);
+      processStorageBatch(startOffset, startOffset);
     });
   }
 
@@ -640,24 +658,44 @@ export class SyncManager {
 
   private maybeStartStorageReconciliationForPeer(peer: PeerState): void {
     if (!this.fullStorageReconciliationEnabled) return;
-    if (!this.local.storage) return;
+    const storage = this.local.storage;
+    if (!storage) return;
 
     const sessionId = this.local.currentSessionID;
-    this.local.storage.tryAcquireStorageReconciliationLock(
-      sessionId,
-      peer.id,
-      (result) => {
-        if (!result.acquired) return;
+    const turnId = this.storageReconciliationTurnId(peer.id);
+    storage.tryAcquireStorageReconciliationLock(sessionId, turnId, (result) => {
+      if (!result.acquired) return;
 
-        const lastProcessedOffset = result.lastProcessedOffset;
-        this.startStorageReconciliation(peer, lastProcessedOffset, () => {
+      const lastProcessedOffset = result.lastProcessedOffset;
+      this.startStorageReconciliation(
+        peer,
+        lastProcessedOffset,
+        () => {
           this.local.storage?.releaseStorageReconciliationLock(
             sessionId,
-            peer.id,
+            turnId,
           );
-        });
-      },
-    );
+        },
+        {
+          select: STORAGE_RECONCILIATION_CONFIG.ACCOUNT_SELECT?.(
+            storage,
+            this.local.getCurrentAccountOrAgentID(),
+          ),
+        },
+      );
+    });
+  }
+
+  /**
+   * (DFP) What the storage's reconciliation lock is taken for: the peer, and the account too when
+   * the run is narrowed to it (`setStorageReconciliationAccountSelect`). With the peer alone, the
+   * first account to connect would use up the turn of every other one in that storage: what they
+   * have there would wait for the whole interval, with nothing saying so.
+   */
+  private storageReconciliationTurnId(peerId: PeerID): PeerID {
+    return STORAGE_RECONCILIATION_CONFIG.ACCOUNT_SELECT
+      ? `${peerId}#${this.local.getCurrentAccountOrAgentID()}`
+      : peerId;
   }
 
   async resumeUnsyncedCoValues(): Promise<void> {
@@ -672,9 +710,16 @@ export class SyncManager {
 
     await new Promise<void>((resolve, reject) => {
       // Load all persisted unsynced CoValues from storage
-      this.local.storage?.getUnsyncedCoValueIDs((unsyncedCoValueIDs) => {
-        const coValuesToLoad = unsyncedCoValueIDs.filter(
-          (coValueId) => !this.local.hasCoValue(coValueId),
+      this.local.storage?.getUnsyncedCoValueIDs(async (unsyncedCoValueIDs) => {
+        // (DFP) What is in memory is left out only when this node follows it already. What was
+        // recorded before this page and mounted before the peer came, as an account always is, had
+        // nobody to take its record off: it stayed there for good, already sent.
+        const coValuesToLoad = await this.unsyncedOfAccount(
+          unsyncedCoValueIDs.filter(
+            (coValueId) =>
+              !this.local.hasCoValue(coValueId) ||
+              !this.unsyncedTracker.has(coValueId),
+          ),
         );
         if (coValuesToLoad.length === 0) {
           resolve();
@@ -763,6 +808,40 @@ export class SyncManager {
   }
 
   /**
+   * (DFP) Unsynced CoValues recorded by another account of this storage. Asked about once: it could
+   * only change by this account writing in one, and then this node follows it from memory.
+   */
+  private unsyncedOfOthers = new Set<RawCoID>();
+
+  /**
+   * (DFP) Of what the storage has recorded as unsynced, what is this account's to send: everything,
+   * unless there is a rule for it (`setUnsyncedResumptionAccountSelect`).
+   */
+  private async unsyncedOfAccount(ids: RawCoID[]): Promise<RawCoID[]> {
+    const storage = this.local.storage;
+    const select =
+      storage &&
+      UNSYNCED_RESUMPTION_CONFIG.ACCOUNT_SELECT?.(
+        storage,
+        this.local.getCurrentAccountOrAgentID(),
+      );
+    if (!select) return ids;
+
+    const batchSize = STORAGE_RECONCILIATION_CONFIG.BATCH_SIZE;
+    const asked = ids.filter((id) => !this.unsyncedOfOthers.has(id));
+    const own: RawCoID[] = [];
+    for (let i = 0; i < asked.length; i += batchSize) {
+      const batch = asked.slice(i, i + batchSize);
+      const selected = new Set(await select(batch));
+      for (const id of batch) {
+        if (selected.has(id)) own.push(id);
+        else this.unsyncedOfOthers.add(id);
+      }
+    }
+    return own;
+  }
+
+  /**
    * Reconciles all in-memory CoValues with the given peer.
    * Creates a subscription for each CoValue that is not already subscribed to.
    */
@@ -774,6 +853,7 @@ export class SyncManager {
       });
 
       // Try to run full storage reconciliation for this peer (scheduled per peer, every 30 days)
+      // (DFP) Per peer and account when it is narrowed to the account
       this.maybeStartStorageReconciliationForPeer(peer);
     }
 
@@ -1437,7 +1517,7 @@ export class SyncManager {
     if (nextOffset !== undefined) {
       this.local.storage?.renewStorageReconciliationLock(
         this.local.currentSessionID,
-        peer.id,
+        this.storageReconciliationTurnId(peer.id),
         nextOffset,
       );
     }
@@ -2095,28 +2175,32 @@ export class SyncManager {
    * (DFP) Whether `id` can leave memory with nothing lost or held up. Used by
    * `LocalNode.internalUnmountCoValue`.
    *
-   * Upstream waits until every persistent server peer has it (`isSyncedToServerPeers`), so a slow
-   * peer kept a CoValue mounted for as long as it took to receive it. A peer that pulls its content
-   * (`pendingContent`) does not need it mounted: what it is owed is computed when its transport has
-   * room, off disk if need be. For those the condition is the disk — what is in memory is stored —
-   * because a piece read off disk before the write lands would miss it and drop the id as paid. A
-   * peer that is pushed to (no `pullContent`) still keeps it in memory until it has it.
+   * With a storage, the condition is the disk: what is in memory is stored. Whoever needs `id` next
+   * looks there first, and a write that has not landed gives an answer that nothing corrects later:
+   * no CoValue, and what depends on it waits in memory without being stored; or its header alone,
+   * and it is mounted empty. That holds whoever else has it, and a node with no persistent peer
+   * passes for one whose peers all do (`isSyncedToServerPeers`).
+   * A disk that is ahead is fine: whoever kept `id` from before it was last unmounted writes past
+   * the one in memory.
+   *
+   * Upstream also waits until every persistent server peer has it, so a slow peer kept a CoValue
+   * mounted for as long as it took to receive it. A peer that pulls its content (`pendingContent`)
+   * does not need it mounted: what it is owed is computed when its transport has room, off disk if
+   * need be. A peer that is pushed to (no `pullContent`) still keeps it in memory until it has it.
    */
   canLeaveMemory(id: RawCoID): boolean {
-    if (this.isSyncedToServerPeers(id)) return true;
-
-    const owed = this.getPersistentServerPeers(id).filter(
-      (peer) => !this.syncState.isSynced(peer, id),
+    const isOwedByPush = this.getPersistentServerPeers(id).some(
+      (peer) => !peer.pendingContent && !this.syncState.isSynced(peer, id),
     );
-    if (owed.some((peer) => !peer.pendingContent)) return false;
+    if (isOwedByPush) return false;
 
     const storage = this.local.storage;
-    if (!storage) return false;
+    if (!storage) return this.isSyncedToServerPeers(id);
     const inMemory = this.local.getCoValue(id).knownState();
     const stored = storage.getKnownState(id);
     return (
       (stored.header || !inMemory.header) &&
-      areCurrentSessionsInSyncWith(inMemory.sessions, stored.sessions)
+      isKnownStateSubsetOf(inMemory.sessions, stored.sessions)
     );
   }
 

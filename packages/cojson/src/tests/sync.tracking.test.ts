@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { setUnsyncedResumptionAccountSelect } from "../config";
+import { RawCoID } from "../exports";
 import { setSyncStateTrackingBatchDelay } from "../UnsyncedCoValuesTracker";
 import {
   blockMessageTypeOnOutgoingPeer,
@@ -22,6 +24,7 @@ beforeEach(async () => {
 
 afterEach(() => {
   setSyncStateTrackingBatchDelay(1000);
+  setUnsyncedResumptionAccountSelect(undefined);
 });
 
 describe("coValue sync state tracking", () => {
@@ -539,5 +542,113 @@ describe("sync resumption", () => {
     expect(unsyncedCoValueIDs).toHaveLength(2);
     expect(unsyncedCoValueIDs).toContain(map.id);
     expect(unsyncedCoValueIDs).toContain(group.id);
+  });
+
+  // (DFP)
+  test("a record of what is already in memory is taken up too", async () => {
+    const client = setupTestNode({ connected: false });
+    const { storage } = client.addStorage();
+    const map = client.node.createGroup().createMap();
+    map.set("key", "value");
+    await map.core.waitForSync();
+
+    await client.restart();
+    client.addStorage({ storage });
+    // Opened with nobody there, as an account is on every start: its record is only on disk.
+    await client.node.load(map.id);
+    expect(client.node.syncManager.unsyncedTracker.has(map.id)).toBe(false);
+    client.connectToSyncServer({ persistent: true });
+
+    await waitFor(async () => {
+      const unsynced = await new Promise<string[]>((resolve) =>
+        storage.getUnsyncedCoValueIDs(resolve),
+      );
+      expect(unsynced).toEqual([]);
+    });
+    expect(jazzCloud.node.hasCoValue(map.id)).toBe(true);
+  });
+});
+
+// (DFP)
+describe("sync resumption narrowed to the account of the node", () => {
+  /** Two accounts that wrote on one storage with nobody to send it to. */
+  async function setupSharedDisk() {
+    const beto = setupTestNode({ connected: false });
+    const { storage } = beto.addStorage();
+    const ana = setupTestNode({ connected: false });
+    ana.addStorage({ storage });
+
+    const owners = new Map<RawCoID, string>();
+    const make = async ({ node }: typeof beto) => {
+      const group = node.createGroup();
+      const map = group.createMap();
+      map.set("hello", "world", "trusting");
+      await map.core.waitForSync();
+      for (const id of [group.id, map.id]) {
+        owners.set(id, node.getCurrentAccountOrAgentID());
+      }
+      return [group.id, map.id];
+    };
+    const ids = { beto: await make(beto), ana: await make(ana) };
+
+    const asked: RawCoID[] = [];
+    setUnsyncedResumptionAccountSelect((selectStorage, account) => {
+      expect(selectStorage).toBe(storage);
+      return async (batch) => {
+        asked.push(...batch);
+        return batch.filter((id) => owners.get(id) === account);
+      };
+    });
+
+    /** The page of `who` opened again: a new session, and nothing in memory. */
+    const reopen = (who: typeof beto) => {
+      const page = who.spawnNewSession();
+      page.addStorage({ storage });
+      return page;
+    };
+    const onServer = (list: RawCoID[]) =>
+      list.map((id) => jazzCloud.node.hasCoValue(id));
+    /** What the storage has recorded, as a set: it is in no order. */
+    const unsynced = async () =>
+      new Set(
+        await new Promise<RawCoID[]>((resolve) =>
+          storage.getUnsyncedCoValueIDs(resolve),
+        ),
+      );
+
+    return { beto, ana, ids, asked, reopen, onServer, unsynced };
+  }
+
+  test("what is of another account stays recorded, and goes when that one is back", async () => {
+    const { beto, ana, ids, reopen, onServer, unsynced } =
+      await setupSharedDisk();
+
+    const page = reopen(ana);
+    page.connectToSyncServer({ persistent: true });
+    await waitFor(async () =>
+      expect(await unsynced()).toEqual(new Set(ids.beto)),
+    );
+    expect(onServer(ids.ana)).toEqual([true, true]);
+    expect(onServer(ids.beto)).toEqual([false, false]);
+    expect(page.node.syncManager.unsyncedTracker.isAllSynced()).toBe(true);
+
+    reopen(beto).connectToSyncServer({ persistent: true });
+    await waitFor(async () => expect(await unsynced()).toEqual(new Set()));
+    expect(onServer(ids.beto)).toEqual([true, true]);
+  });
+
+  test("what was left out is asked about once per node, not on every connection", async () => {
+    const { ana, ids, asked, reopen, unsynced } = await setupSharedDisk();
+
+    const page = reopen(ana);
+    page.connectToSyncServer({ persistent: true });
+    await waitFor(async () =>
+      expect(await unsynced()).toEqual(new Set(ids.beto)),
+    );
+    expect(new Set(asked)).toEqual(new Set([...ids.beto, ...ids.ana]));
+
+    asked.length = 0;
+    await page.node.syncManager.resumeUnsyncedCoValues();
+    expect(asked).toEqual([]);
   });
 });

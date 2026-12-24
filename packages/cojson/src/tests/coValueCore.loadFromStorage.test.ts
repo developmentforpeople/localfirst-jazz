@@ -35,7 +35,7 @@ function createMockStorage(
     getCoValueIDs?: (
       limit: number,
       offset: number,
-      callback: (batch: { id: RawCoID }[]) => void,
+      callback: (batch: { id: RawCoID; rowID: number }[]) => void,
     ) => void;
     getCoValueCount?: (callback: (count: number) => void) => void;
     load?: (

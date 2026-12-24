@@ -867,6 +867,33 @@ describe("getCoValueIDs", () => {
       expect(expectedIds.has(id)).toBe(true);
     }
   });
+
+  // (DFP) Erasing locally deletes rows, and here the hole used to come back as a short batch, which
+  // is how whoever walks the store knows that it is over.
+  test("goes on past the rows that are not there any more", async () => {
+    const node = createTestNode();
+    const storage = await getIndexedDBStorage();
+    node.setStorage(storage);
+    const group = node.createGroup();
+    const maps = Array.from({ length: 9 }, (_, i) => group.createMap({ i }));
+    await Promise.all(maps.map((map) => map.core.waitForSync()));
+    // Longer than a batch, so one of them would come back empty.
+    const erased = maps.splice(1, 5);
+    for (const map of erased) await node.eraseLocally(map.id);
+
+    const limit = 3;
+    const walked: string[] = [];
+    for (let offset = 0; ; ) {
+      const batch = await new Promise<{ id: string; rowID: number }[]>(
+        (resolve) => storage.getCoValueIDs(limit, offset, resolve),
+      );
+      walked.push(...batch.map(({ id }) => id));
+      if (batch.length < limit) break;
+      offset = batch[batch.length - 1]!.rowID;
+    }
+
+    expect(walked).toEqual([group.id, ...maps.map((map) => map.id)]);
+  });
 });
 
 describe("getCoValueCount", () => {
@@ -959,6 +986,37 @@ describe("full storage reconciliation", () => {
     anotherClient.syncManager.startStorageReconciliation(serverPeer);
 
     await waitFor(() => syncServer.hasCoValue(group.id));
+    for (const map of maps) {
+      await waitFor(() => syncServer.hasCoValue(map.id));
+    }
+  });
+
+  // (DFP) What forgetting a group leaves behind (`eraseLocallyHangingFrom`)
+  test("reaches the CoValues stored after the ones that were erased", async () => {
+    cojsonInternals.setStorageReconciliationBatchSize(2);
+    const client = createTestNode();
+    const storage = await getIndexedDBStorage();
+    client.setStorage(storage);
+    const group = client.createGroup();
+    const maps = Array.from({ length: 6 }, (_, i) => group.createMap({ i }));
+    await Promise.all(maps.map((map) => map.core.waitForSync()));
+    for (const map of maps.splice(0, 3)) await client.eraseLocally(map.id);
+
+    const anotherClient = createTestNode();
+    anotherClient.setStorage(storage);
+    const syncServer = createTestNode();
+    connectToSyncServer(anotherClient, syncServer, true);
+    const serverPeer = Object.values(anotherClient.syncManager.peers).find(
+      (p) => p.role === "server" && p.persistent,
+    )!;
+    await new Promise<void>((resolve) =>
+      anotherClient.syncManager.startStorageReconciliation(
+        serverPeer,
+        0,
+        resolve,
+      ),
+    );
+
     for (const map of maps) {
       await waitFor(() => syncServer.hasCoValue(map.id));
     }

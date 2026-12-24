@@ -3,6 +3,7 @@ import { assert, beforeEach, describe, expect, test, vi } from "vitest";
 import { setGarbageCollectorMaxAge } from "../config";
 import {
   blockMessageTypeOnOutgoingPeer,
+  loadCoValueOrFail,
   TEST_NODE_CONFIG,
   setupTestAccount,
   setupTestNode,
@@ -127,6 +128,94 @@ describe("garbage collector", () => {
 
     expect(client.node.getCoValue(map.id).isAvailable()).toBe(false);
   });
+
+  // (DFP) «Every persistent server peer has it» is also true of a node with none.
+  test.each([
+    ["no server peers", false],
+    ["a server peer that is not persistent", true],
+  ])(
+    "with %s, a coValue leaves memory once it is on disk, and not before",
+    async (_, connected) => {
+      const client = setupTestNode();
+      await client.addAsyncStorage({ ourName: "client" });
+      if (connected) client.connectToSyncServer({ persistent: false });
+
+      const group = client.node.createGroup();
+      expect(group.core.unmount()).toBe(false);
+
+      await client.node.syncManager.waitForStorageSync(group.id);
+      expect(group.core.unmount()).toBe(true);
+    },
+  );
+
+  // (DFP) Whoever kept the CoValue from before it was unmounted still writes, and the one mounted
+  // since does not hear of it: staying is what would keep the old content on screen.
+  test("a coValue that the disk is ahead of leaves memory", async () => {
+    const client = setupTestNode();
+    const { storage } = await client.addAsyncStorage({ ourName: "client" });
+    const before = client.node.createGroup().createMap({ name: "one" });
+    await client.node.syncManager.waitForStorageSync(before.id);
+    expect(before.core.unmount()).toBe(true);
+    const mounted = await loadCoValueOrFail<typeof before>(
+      client.node,
+      before.id,
+    );
+
+    before.set("name", "two");
+    await vi.waitFor(() =>
+      expect(storage.getKnownState(before.id).sessions).toEqual(
+        before.core.knownState().sessions,
+      ),
+    );
+    expect(mounted.get("name")).toBe("one");
+    expect(mounted.core.unmount()).toBe(true);
+
+    const again = await loadCoValueOrFail<typeof before>(
+      client.node,
+      before.id,
+    );
+    expect(again.get("name")).toBe("two");
+  });
+
+  // (DFP) What it broke, by how far the write of the group had got when the map looked for it on
+  // disk: with nothing there, the map waited in memory and was never stored; with only its header,
+  // the group was mounted empty, and stayed so with all of it on disk.
+  test.each(["upsertCoValue", "transaction"] as const)(
+    "a group given back as it arrives is still there for what it owns (slow %s)",
+    async (step) => {
+      const writer = setupTestNode();
+      const group = writer.node.createGroup();
+      const map = group.createMap();
+      map.set("hello", "world", "trusting");
+
+      const client = setupTestNode();
+      const { storage } = await client.addAsyncStorage({ ourName: "client" });
+      const { dbClient } = storage as unknown as {
+        dbClient: Record<typeof step, (...args: unknown[]) => Promise<unknown>>;
+      };
+      const write = dbClient[step].bind(dbClient);
+      vi.spyOn(dbClient, step).mockImplementationOnce(async (...args) => {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        return write(...args);
+      });
+      for (const { core } of [group, map]) {
+        for (const piece of core.newContentSince(undefined)!) {
+          client.node.syncManager.handleNewContent(piece, "import");
+        }
+        client.node.getCoValue(core.id).unmount();
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+
+      await vi.waitFor(() =>
+        expect(storage.getKnownState(map.id).sessions).toEqual(
+          map.core.knownState().sessions,
+        ),
+      );
+      expect(client.node.getCoValue(group.id).knownState().sessions).toEqual(
+        group.core.knownState().sessions,
+      );
+    },
+  );
 
   test("account coValues are not garbage collected if they have dependencies", async () => {
     const client = await setupTestAccount({

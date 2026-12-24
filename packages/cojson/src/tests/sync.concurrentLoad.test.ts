@@ -812,6 +812,8 @@ describe("concurrent load", () => {
     const group = client.node.createGroup();
     const map = group.createMap();
     map.set("key", "value", "trusting");
+    // (DFP) Nothing leaves memory before it is on disk
+    await client.node.syncManager.waitForStorageSync(map.id);
 
     client.node.garbageCollector?.collect();
     client.node.garbageCollector?.collect();

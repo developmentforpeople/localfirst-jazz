@@ -354,9 +354,12 @@ export class SQLiteClient
     return undefined;
   }
 
-  getCoValueIDs(limit: number, offset: number): { id: RawCoID }[] {
-    return this.db.query<{ id: RawCoID }>(
-      "SELECT id FROM coValues WHERE rowID > ? ORDER BY rowID LIMIT ?",
+  getCoValueIDs(
+    limit: number,
+    offset: number,
+  ): { id: RawCoID; rowID: number }[] {
+    return this.db.query<{ id: RawCoID; rowID: number }>(
+      "SELECT id, rowID FROM coValues WHERE rowID > ? ORDER BY rowID LIMIT ?",
       [offset, limit],
     );
   }

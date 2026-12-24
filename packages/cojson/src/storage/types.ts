@@ -137,16 +137,19 @@ export interface StorageAPI {
 
   /**
    * Get a batch of CoValue IDs from storage.
-   * Used for full storage reconciliation. Call repeatedly with increasing offset
-   * until the returned batch has length < limit (or 0) to enumerate all IDs.
+   * Used for full storage reconciliation. To enumerate all IDs, call repeatedly with the `rowID`
+   * of the last one returned, until the batch has length < limit (or 0).
+   *
+   * (DFP) Not with `offset + limit`: rows are deleted (`eraseLocally`), so where a batch ends is
+   * something only the storage knows.
    * @param limit - Max number of IDs to return (e.g. 100).
-   * @param offset - Number of IDs to skip (0 for first batch).
-   * @param callback - Called with the batch. Ordering must be stable (e.g. by id).
+   * @param offset - The `rowID` to start after (0 for first batch).
+   * @param callback - Called with the batch, in `rowID` order. It is only short at the end.
    */
   getCoValueIDs(
     limit: number,
     offset: number,
-    callback: (batch: { id: RawCoID }[]) => void,
+    callback: (batch: { id: RawCoID; rowID: number }[]) => void,
   ): void;
 
   /**
@@ -354,7 +357,10 @@ export interface DBClientInterfaceAsync {
     coValueId: string,
   ): Promise<CoValueKnownState | undefined>;
 
-  getCoValueIDs(limit: number, offset: number): Promise<{ id: RawCoID }[]>;
+  getCoValueIDs(
+    limit: number,
+    offset: number,
+  ): Promise<{ id: RawCoID; rowID: number }[]>;
 
   getCoValueCount(): Promise<number>;
 
@@ -474,7 +480,10 @@ export interface DBClientInterfaceSync {
    */
   getCoValueKnownState(coValueId: string): CoValueKnownState | undefined;
 
-  getCoValueIDs(limit: number, offset: number): { id: RawCoID }[];
+  getCoValueIDs(
+    limit: number,
+    offset: number,
+  ): { id: RawCoID; rowID: number }[];
 
   getCoValueCount(): number;
 
