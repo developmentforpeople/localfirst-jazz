@@ -117,6 +117,57 @@ export class StorageApiAsync implements StorageAPI {
     loadPromise.then(callback);
   }
 
+  loadKnownStates(
+    ids: RawCoID[],
+    callback: (knownStates: Map<RawCoID, CoValueKnownState>) => void,
+  ): void {
+    const found = new Map<RawCoID, CoValueKnownState>();
+    const unknown: RawCoID[] = [];
+    for (const id of ids) {
+      const cached = this.knownStates.getCachedKnownState(id);
+      if (cached) found.set(id, cached);
+      else unknown.push(id);
+    }
+
+    if (unknown.length === 0) {
+      callback(found);
+      return;
+    }
+
+    this.dbClient
+      .getCoValueKnownStates(unknown)
+      .then(
+        (knownStates) => {
+          for (const knownState of knownStates) {
+            // What got here while this was reading may be ahead of what it read
+            const cached = this.knownStates.getCachedKnownState(knownState.id);
+            if (!cached) {
+              this.knownStates.setKnownState(knownState.id, knownState);
+            }
+            found.set(knownState.id, cached ?? knownState);
+          }
+        },
+        async (err) => {
+          // One of them is enough to fail the whole read, and it must not hide the rest
+          logger.warn("Failed to load knownStates from storage at once", {
+            err,
+          });
+          await Promise.all(
+            unknown.map(
+              (id) =>
+                new Promise<void>((resolve) =>
+                  this.loadKnownState(id, (knownState) => {
+                    if (knownState) found.set(id, knownState);
+                    resolve();
+                  }),
+                ),
+            ),
+          );
+        },
+      )
+      .then(() => callback(found));
+  }
+
   readNextPieceSince(
     id: RawCoID,
     since: CoValueKnownState | undefined,
@@ -580,7 +631,9 @@ export class StorageApiAsync implements StorageAPI {
   getCoValueIDs(
     limit: number,
     offset: number,
-    callback: (batch: { id: RawCoID; rowID: number }[]) => void,
+    callback: (
+      batch: { id: RawCoID; rowID: number; header?: CoValueHeader }[],
+    ) => void,
   ): void {
     this.dbClient.getCoValueIDs(limit, offset).then(callback);
   }

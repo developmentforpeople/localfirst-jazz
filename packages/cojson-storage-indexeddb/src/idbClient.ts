@@ -452,7 +452,13 @@ export class IDBClient implements DBClientInterfaceAsync {
   async getCoValueIDs(
     limit: number,
     offset: number,
-  ): Promise<{ id: RawCoID; rowID: number }[]> {
+  ): Promise<
+    {
+      id: RawCoID;
+      rowID: number;
+      header: CojsonInternalTypes.CoValueHeader;
+    }[]
+  > {
     const rows = await queryIndexedDbStore<StoredCoValueRow[]>(
       this.db,
       "coValues",
@@ -461,7 +467,7 @@ export class IDBClient implements DBClientInterfaceAsync {
         // comes back short, or empty, where rows were deleted, and short means the end.
         store.getAll(IDBKeyRange.lowerBound(offset, true), limit),
     );
-    return rows.map((row) => ({ id: row.id, rowID: row.rowID }));
+    return rows.map(({ id, rowID, header }) => ({ id, rowID, header }));
   }
 
   async getCoValueCount(): Promise<number> {
@@ -606,5 +612,49 @@ export class IDBClient implements DBClientInterfaceAsync {
     }
 
     return knownState;
+  }
+
+  /**
+   * (DFP) One transaction for all of them. It resolves in `oncomplete`, and not with the last
+   * request: a write over these stores waits for this transaction to end, so there, and in the
+   * promises that hang from it, none has landed yet.
+   */
+  getCoValueKnownStates(
+    coValueIds: RawCoID[],
+  ): Promise<CojsonInternalTypes.CoValueKnownState[]> {
+    return new Promise((resolve, reject) => {
+      const tx = this.db.transaction(["coValues", "sessions"], "readonly");
+      const coValuesById = tx.objectStore("coValues").index("coValuesById");
+      const sessionsByCoValue = tx
+        .objectStore("sessions")
+        .index("sessionsByCoValue");
+      const knownStates: CojsonInternalTypes.CoValueKnownState[] = [];
+
+      tx.oncomplete = () => resolve(knownStates);
+      tx.onabort = () =>
+        reject(tx.error ?? new Error("The IndexedDB transaction was aborted"));
+
+      for (const id of coValueIds) {
+        const coValue: IDBRequest<StoredCoValueRow | undefined> =
+          coValuesById.get(id);
+        coValue.onsuccess = () => {
+          if (!coValue.result) return;
+          const sessions: IDBRequest<StoredSessionRow[]> =
+            sessionsByCoValue.getAll(coValue.result.rowID);
+          sessions.onsuccess = () => {
+            knownStates.push({
+              id,
+              header: true,
+              sessions: Object.fromEntries(
+                sessions.result.map(({ sessionID, lastIdx }) => [
+                  sessionID,
+                  lastIdx,
+                ]),
+              ),
+            });
+          };
+        };
+      }
+    });
   }
 }

@@ -145,11 +145,15 @@ export interface StorageAPI {
    * @param limit - Max number of IDs to return (e.g. 100).
    * @param offset - The `rowID` to start after (0 for first batch).
    * @param callback - Called with the batch, in `rowID` order. It is only short at the end.
+   *   (DFP) Each row comes with its `header` where reading the id already reads it, which is
+   *   IndexedDB.
    */
   getCoValueIDs(
     limit: number,
     offset: number,
-    callback: (batch: { id: RawCoID; rowID: number }[]) => void,
+    callback: (
+      batch: { id: RawCoID; rowID: number; header?: CoValueHeader }[],
+    ) => void,
   ): void;
 
   /**
@@ -194,6 +198,17 @@ export interface StorageAPI {
   loadKnownState(
     id: string,
     callback: (knownState: CoValueKnownState | undefined) => void,
+  ): void;
+
+  /**
+   * (DFP) `loadKnownState` of many CoValues in one read, for whoever sweeps the store.
+   *
+   * @param callback - Called once, always. An id that is not in the answer is not on disk or could
+   *   not be read, which are the same `undefined` in `loadKnownState`.
+   */
+  loadKnownStates(
+    ids: RawCoID[],
+    callback: (knownStates: Map<RawCoID, CoValueKnownState>) => void,
   ): void;
 
   /**
@@ -357,10 +372,18 @@ export interface DBClientInterfaceAsync {
     coValueId: string,
   ): Promise<CoValueKnownState | undefined>;
 
+  /**
+   * (DFP) The knownStates of the ones that are stored. Rejects if any of them cannot be read.
+   *
+   * Whatever this resolves with goes into a cache that nothing checks against the disk again, so
+   * it must resolve before a write that was waiting for this read can land.
+   */
+  getCoValueKnownStates(coValueIds: RawCoID[]): Promise<CoValueKnownState[]>;
+
   getCoValueIDs(
     limit: number,
     offset: number,
-  ): Promise<{ id: RawCoID; rowID: number }[]>;
+  ): Promise<{ id: RawCoID; rowID: number; header?: CoValueHeader }[]>;
 
   getCoValueCount(): Promise<number>;
 

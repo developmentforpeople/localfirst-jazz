@@ -69,6 +69,7 @@ function createMockStorage(
     getKnownState: opts.getKnownState || vi.fn(),
     loadKnownState:
       opts.loadKnownState || vi.fn((id, callback) => callback(undefined)),
+    loadKnownStates: vi.fn(),
     waitForSync: opts.waitForSync || vi.fn().mockResolvedValue(undefined),
     trackCoValuesSyncState: opts.trackCoValuesSyncState || vi.fn(),
     getUnsyncedCoValueIDs: opts.getUnsyncedCoValueIDs || vi.fn(),
