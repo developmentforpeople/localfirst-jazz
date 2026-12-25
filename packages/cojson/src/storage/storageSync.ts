@@ -122,6 +122,18 @@ export class StorageApiSync implements StorageAPI {
     callback(this.dbClient.getCoValueKnownState(id));
   }
 
+  loadKnownStates(
+    ids: RawCoID[],
+    callback: (knownStates: Map<RawCoID, CoValueKnownState>) => void,
+  ): void {
+    const found = new Map<RawCoID, CoValueKnownState>();
+    for (const id of ids) {
+      const knownState = this.dbClient.getCoValueKnownState(id);
+      if (knownState) found.set(id, knownState);
+    }
+    callback(found);
+  }
+
   readNextPieceSince(
     id: RawCoID,
     since: CoValueKnownState | undefined,

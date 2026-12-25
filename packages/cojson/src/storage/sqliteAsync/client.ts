@@ -573,4 +573,13 @@ export class SQLiteClientAsync implements DBClientInterfaceAsync {
 
     return knownState;
   }
+
+  async getCoValueKnownStates(
+    coValueIds: RawCoID[],
+  ): Promise<CoValueKnownState[]> {
+    const knownStates = await Promise.all(
+      coValueIds.map((id) => this.getCoValueKnownState(id)),
+    );
+    return knownStates.filter((knownState) => knownState !== undefined);
+  }
 }
